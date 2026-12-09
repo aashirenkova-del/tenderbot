@@ -1,6 +1,6 @@
 """
 Бот для отслеживания тендеров goszakupki.by (AI Studio + словарь)
-Финальная версия 7
+Версия 8 — парсер markdown-формата
 """
 import html
 import json
@@ -31,9 +31,7 @@ YANDEX_API_KEY = os.environ.get("YANDEX_API_KEY", "").strip()
 YANDEX_FOLDER_ID = os.environ.get("YANDEX_FOLDER_ID", "").strip()
 BY_PROXY = os.environ.get("BY_PROXY", "").strip()
 INTERVAL = int(os.environ.get("CHECK_INTERVAL_MIN", "20")) * 60
-# Модель AI Studio: yandexgpt-5.1-lite (быстрая/дешёвая) или yandexgpt-5.1-pro (умнее)
 YANDEX_MODEL = os.environ.get("YANDEX_MODEL", "yandexgpt-5.1-lite")
-# AI Studio использует OpenAI-совместимый endpoint
 AI_STUDIO_URL = "https://api.ai.studio.yandex.ru/v1/chat/completions"
 
 BASE = "https://goszakupki.by"
@@ -53,7 +51,6 @@ if BY_PROXY:
     session.proxies = {"http": BY_PROXY, "https": BY_PROXY}
 
 DEAD_STATUSES = ["заверш", "отмен", "несостояв", "определение победителя", "подписание договора"]
-LINK_RE = re.compile(r"/(?:marketing|single-source|request|auction|trade|tender|purchase)/view/(\d+)")
 
 
 def http_get(url, params=None, tries=3):
@@ -70,72 +67,50 @@ def http_get(url, params=None, tries=3):
 
 
 def parse_list(html_text):
-    soup = BeautifulSoup(html_text, "html.parser")
+    """
+    Парсер markdown-формата goszakupki.by.
+    Ищет блоки вида:
+    | auc0003927769
+    |Организация [название](ссылка)
+    |Процедура
+    |Статус
+    |Дата
+    |Цена
+    |
+    """
     out = []
-    seen_ids = set()
-
-    for a in soup.find_all("a", href=LINK_RE):
-        m = LINK_RE.search(a["href"])
+    
+    # Регулярное выражение для поиска блоков тендеров
+    # Формат: | auc...\n|...[...](ссылка)\n|...\n|...\n|...\n|...|
+    pattern = r'\|\s*(auc\d+)\s*\n\|([^|]+)\[([^\]]+)\]\(([^)]+)\)\s*\n\|([^|]+)\n\|([^|]+)\n\|([^|]+)\n\|([^|]+)\|'
+    
+    matches = re.findall(pattern, html_text)
+    
+    for match in matches:
+        number = match[0].strip()
+        customer_raw = match[1].strip()
+        title = match[2].strip()
+        href = match[3].strip()
+        procedure = match[4].strip()
+        status = match[5].strip()
+        deadline = match[6].strip()
+        price = match[7].strip()
+        
+        # Извлекаем ID из ссылки
+        m = re.search(r'/view/(\d+)', href)
         if not m:
             continue
+        
         tender_id = int(m.group(1))
-        if tender_id in seen_ids:
-            continue
-        seen_ids.add(tender_id)
-
-        title = a.get_text(" ", strip=True)
-        if not title:
-            continue
-
-        tr = a.find_parent("tr")
-        number = ""
-        customer = ""
-        procedure = ""
-        status = ""
-        deadline = ""
-        price = ""
-
-        if tr:
-            tds = tr.find_all(["td", "th"])
-            if tds:
-                for td in tds:
-                    mt = re.search(r"auc\d+", td.get_text(" ", strip=True))
-                    if mt:
-                        number = mt.group(0)
-                        break
-
-                cell_with_link = a.find_parent(["td", "th"])
-                if cell_with_link:
-                    clone = BeautifulSoup(str(cell_with_link), "html.parser")
-                    for x in clone.find_all("a"):
-                        x.decompose()
-                    org = clone.get_text(" ", strip=True)
-                    org = re.sub(r"в\s+(ГИАС|ИС)\s*[«Тендеры\s:]*\d+", "", org).strip()
-                    customer = org[:200]
-
-                other_cells = [td.get_text(" ", strip=True) for td in tds if td is not cell_with_link]
-                for txt in other_cells:
-                    low = txt.lower()
-                    if any(k in low for k in ["аукцион", "запрос", "конкурс", "заявка", "источник", "процедура"]):
-                        if not procedure:
-                            procedure = txt
-                    elif any(k in low for k in ["подача", "ожидание", "проводятся", "рассмотрение",
-                                                 "определение", "подписание", "завершен", "отменен",
-                                                 "признан", "приостановлен", "предварительный",
-                                                 "утверждение", "различен", "выбран"]):
-                        if not status:
-                            status = txt
-                    elif re.search(r"\d{2}\.\d{2}\.\d{4}", txt):
-                        if not deadline:
-                            deadline = txt
-                    elif "byn" in low:
-                        if not price:
-                            price = txt
-
+        
+        # Очищаем название организации от скобок и номеров
+        customer = re.sub(r'\[.*?\]', '', customer_raw).strip()
+        customer = re.sub(r'в\s+(ГИАС|ИС)\s*[«Тендеры\s:]*\d*', '', customer).strip()
+        
         out.append({
             "id": tender_id,
             "title": title,
-            "url": BASE + a["href"],
+            "url": BASE + href,
             "customer": customer,
             "number": number,
             "procedure": procedure,
@@ -144,7 +119,7 @@ def parse_list(html_text):
             "price": price,
             "dead": any(s in status.lower() for s in DEAD_STATUSES),
         })
-
+    
     return out
 
 
