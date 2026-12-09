@@ -9,11 +9,15 @@ import re
 import sqlite3
 import sys
 import time
+import urllib3
 
 import requests
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from keywords import CUSTOMER_HINTS, NOT_SUITABLE, STRONG, WEAK
+
+# Отключаем SSL-предупреждения (нужно из-за кривого сертификата icetrade.by)
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 load_dotenv()
 
@@ -67,7 +71,7 @@ def http_get(url, params=None, tries=3):
     last = None
     for i in range(tries):
         try:
-            r = session.get(url, params=params, timeout=40)
+            r = session.get(url, params=params, timeout=40, verify=False)
             r.raise_for_status()
             return r.text
         except Exception as ex:
