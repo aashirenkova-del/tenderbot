@@ -12,6 +12,7 @@ import time
 import urllib3
 
 import cloudscraper
+import requests
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from keywords import CUSTOMER_HINTS, NOT_SUITABLE, STRONG, WEAK
