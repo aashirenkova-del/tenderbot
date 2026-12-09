@@ -41,7 +41,7 @@ DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen.db")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("tenderbot")
 
-# Создаём scraper с отключением SSL-проверки
+# Создаём scraper (без verify=False - cloudscraper сам справится)
 scraper = cloudscraper.create_scraper(
     browser={
         "browser": "chrome",
@@ -78,7 +78,7 @@ def http_get(url, params=None, tries=3):
     last = None
     for i in range(tries):
         try:
-            r = scraper.get(url, params=params, timeout=40, verify=False)
+            r = scraper.get(url, params=params, timeout=40)
             r.raise_for_status()
             return r.text
         except Exception as ex:
@@ -236,7 +236,7 @@ def yandex_gpt_filter(lots):
             ],
         }
         try:
-            resp = requests.post(url, json=data, headers=headers, timeout=30, verify=False)
+            resp = requests.post(url, json=data, headers=headers, timeout=30)
             resp.raise_for_status()
             result = resp.json()
             text = result["result"]["alternatives"][0]["message"]["text"]
