@@ -1,22 +1,26 @@
 """
-Бот для отслеживания тендеров icetrade.by (версия с YandexGPT + HTTP-прокси)
+Бот для отслеживания тендеров icetrade.by (с обходом защиты и YandexGPT)
 """
 import html
 import json
 import logging
 import os
 import re
+import ssl
 import sqlite3
 import sys
 import time
 import urllib3
 
+import cloudscraper
 import requests
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from keywords import CUSTOMER_HINTS, NOT_SUITABLE, STRONG, WEAK
+from requests.adapters import HTTPAdapter
+from urllib3.poolmanager import PoolManager
 
-# Отключаем SSL-предупреждения (нужно из-за кривого сертификата icetrade.by)
+# Отключаем предупреждения SSL
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 load_dotenv()
@@ -36,15 +40,25 @@ DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen.db")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("tenderbot")
 
-session = requests.Session()
-session.headers.update({
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                  "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
-    "Accept-Language": "ru-RU,ru;q=0.9",
-})
+# --- Костыль для обхода ошибки "Cannot set verify_mode to CERT_NONE when check_hostname is enabled" ---
+class NoVerifyAdapter(HTTPAdapter):
+    def init_poolmanager(self, *args, **kwargs):
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        kwargs['ssl_context'] = ctx
+        return super().init_poolmanager(*args, **kwargs)
+
+# Создаём scraper, который обходит защиту сайта
+scraper = cloudscraper.create_scraper(
+    browser={'browser': 'chrome', 'platform': 'windows', 'mobile': False}
+)
+scraper.mount('https://', NoVerifyAdapter())
+scraper.mount('http://', NoVerifyAdapter())
+scraper.verify = False
 
 if BY_PROXY:
-    session.proxies = {"http": BY_PROXY, "https": BY_PROXY}
+    scraper.proxies = {"http": BY_PROXY, "https": BY_PROXY}
 
 
 def list_params(page=1):
@@ -71,7 +85,7 @@ def http_get(url, params=None, tries=3):
     last = None
     for i in range(tries):
         try:
-            r = session.get(url, params=params, timeout=40, verify=False)
+            r = scraper.get(url, params=params, timeout=40)
             r.raise_for_status()
             return r.text
         except Exception as ex:
@@ -347,7 +361,8 @@ def main():
     if not YANDEX_API_KEY or not YANDEX_FOLDER_ID:
         sys.exit("Заполните YANDEX_API_KEY и YANDEX_FOLDER_ID в переменных окружения")
 
-    if "--test" in sys.argv:
+    # ТЕСТОВЫЙ РЕЖИМ: проверяем все текущие лоты прямо сейчас
+    if True:  # ВАЖНО: после теста поменяйте обратно на if "--test" in sys.argv:
         lots = parse_list(http_get(f"{BASE}/search/auctions", params=list_params(1)))
         log.info("получено лотов: %d", len(lots))
         n = process(lots)
@@ -357,7 +372,7 @@ def main():
     con = db()
     first_run = con.execute("SELECT COUNT(*) FROM seen").fetchone()[0] == 0
     fails = 0
-    tg_send("✅ Бот запущен и следит за icetrade.by (с ИИ YandexGPT + HTTP-прокси)")
+    tg_send("✅ Бот запущен и следит за icetrade.by (с ИИ YandexGPT + cloudscraper)")
 
     while True:
         try:
