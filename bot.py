@@ -1,11 +1,12 @@
 """
-Бот для отслеживания тендеров icetrade.by (версия с YandexGPT + cloudscraper)
+Бот для отслеживания тендеров icetrade.by (версия с YandexGPT + cloudscraper + SOCKS5)
 """
 import html
 import json
 import logging
 import os
 import re
+import ssl
 import sqlite3
 import sys
 import time
@@ -17,7 +18,8 @@ from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from keywords import CUSTOMER_HINTS, NOT_SUITABLE, STRONG, WEAK
 
-# Отключаем SSL-предупреждения
+# ГЛОБАЛЬНО отключаем SSL-проверку (нужно для SOCKS5 прокси)
+ssl._create_default_https_context = ssl._create_unverified_context
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 try:
     requests.packages.urllib3.disable_warnings()
@@ -41,7 +43,7 @@ DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen.db")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("tenderbot")
 
-# Создаём scraper (без verify=False - cloudscraper сам справится)
+# Создаём scraper
 scraper = cloudscraper.create_scraper(
     browser={
         "browser": "chrome",
@@ -78,7 +80,7 @@ def http_get(url, params=None, tries=3):
     last = None
     for i in range(tries):
         try:
-            r = scraper.get(url, params=params, timeout=40)
+            r = scraper.get(url, params=params, timeout=40, verify=False)
             r.raise_for_status()
             return r.text
         except Exception as ex:
@@ -364,7 +366,7 @@ def main():
     con = db()
     first_run = con.execute("SELECT COUNT(*) FROM seen").fetchone()[0] == 0
     fails = 0
-    tg_send("✅ Бот запущен и следит за icetrade.by (с ИИ YandexGPT + cloudscraper)")
+    tg_send("✅ Бот запущен и следит за icetrade.by (с ИИ YandexGPT + cloudscraper + SOCKS5)")
 
     while True:
         try:
