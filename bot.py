@@ -1,6 +1,6 @@
 """
 Бот для отслеживания тендеров goszakupki.by (YandexGPT + словарь)
-Версия 3 — исправленный парсер под реальную структуру сайта
+Версия 4 — парсер markdown-формата (без таблицы)
 """
 import html
 import json
@@ -46,12 +46,10 @@ session.headers.update({
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
     "Accept-Language": "ru-RU,ru;q=0.9",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
 })
 if BY_PROXY:
     session.proxies = {"http": BY_PROXY, "https": BY_PROXY}
 
-# Статусы, при которых тендер уже мёртвый
 DEAD_STATUSES = ["заверш", "отмен", "несостояв", "определение победителя", "подписание договора"]
 
 
@@ -69,60 +67,34 @@ def http_get(url, params=None, tries=3):
 
 
 def parse_list(html_text):
-    """Парсер под реальную структуру goszakupki.by"""
-    soup = BeautifulSoup(html_text, "html.parser")
-    
-    # Ищем таблицу с тендерами
-    table = soup.find("table")
-    if not table:
-        return None, "Таблица не найдена"
-    
+    """Парсер markdown-формата goszakupki.by"""
     out = []
-    rows = table.find_all("tr")
     
-    for row in rows:
-        cells = row.find_all("td")
-        if len(cells) < 6:
-            continue
+    # Ищем блоки, начинающиеся с | auc
+    # Формат: | auc0003927769\n|Организация [название](ссылка)\n|Процедура\n|Статус\n|Дата\n|Цена\n|
+    pattern = r'\|\s*(auc\d+)\s*\n\|([^|]+)\[([^\]]+)\]\(([^)]+)\)\s*\n\|([^|]+)\n\|([^|]+)\n\|([^|]+)\n\|([^|]+)\|'
+    
+    matches = re.findall(pattern, html_text)
+    
+    for match in matches:
+        number = match[0].strip()
+        customer_raw = match[1].strip()
+        title = match[2].strip()
+        href = match[3].strip()
+        procedure = match[4].strip()
+        status = match[5].strip()
+        deadline = match[6].strip()
+        price = match[7].strip()
         
-        # Ячейка 0: номер закупки
-        number = cells[0].get_text(" ", strip=True)
-        if not number.startswith("auc"):
-            continue
-        
-        # Ячейка 1: организация + название тендера (со ссылкой)
-        cell1 = cells[1]
-        link = cell1.find("a", href=re.compile(r"/(marketing|single-source|request)/view/\d+"))
-        if not link:
-            continue
-        
-        href = link.get("href", "")
-        m = re.search(r"/view/(\d+)", href)
+        # Извлекаем ID из ссылки
+        m = re.search(r'/view/(\d+)', href)
         if not m:
             continue
         
         tender_id = int(m.group(1))
-        title = link.get_text(" ", strip=True)
         
-        # Организация — текст ячейки БЕЗ ссылки
-        clone = BeautifulSoup(str(cell1), "html.parser")
-        for a_tag in clone.find_all("a"):
-            a_tag.decompose()
-        customer = clone.get_text(" ", strip=True)
-        # Убираем скобки и лишнее
-        customer = re.sub(r'\[.*?\]', '', customer).strip()
-        
-        # Ячейка 2: вид процедуры
-        procedure = cells[2].get_text(" ", strip=True)
-        
-        # Ячейка 3: статус
-        status = cells[3].get_text(" ", strip=True)
-        
-        # Ячейка 4: дата
-        deadline = cells[4].get_text(" ", strip=True)
-        
-        # Ячейка 5: цена
-        price = cells[5].get_text(" ", strip=True)
+        # Очищаем название организации от скобок
+        customer = re.sub(r'\[.*?\]', '', customer_raw).strip()
         
         out.append({
             "id": tender_id,
@@ -136,6 +108,9 @@ def parse_list(html_text):
             "price": price,
             "dead": any(s in status.lower() for s in DEAD_STATUSES),
         })
+    
+    if not out:
+        return None, f"Не найдено тендеров. Размер HTML: {len(html_text)}"
     
     return out, None
 
