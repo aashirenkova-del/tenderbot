@@ -1,7 +1,5 @@
 """
-Бот для отслеживания тендеров icetrade.by (версия с YandexGPT)
-Запуск:  python bot.py          - работать постоянно
-         python bot.py --test   - прогнать текущую страницу и прислать совпадения
+Бот для отслеживания тендеров icetrade.by (версия с YandexGPT + диагностика)
 """
 import html
 import json
@@ -18,7 +16,6 @@ from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from keywords import CUSTOMER_HINTS, NOT_SUITABLE, STRONG, WEAK
 
-# Отключаем предупреждения SSL (нужно для SOCKS-прокси)
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 try:
     requests.packages.urllib3.disable_warnings()
@@ -27,7 +24,6 @@ except Exception:
 
 load_dotenv()
 
-# ================= НАСТРОЙКИ =================
 TG_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
 CHAT_IDS = [c.strip() for c in os.environ.get("TELEGRAM_CHAT_IDS", "").split(",") if c.strip()]
 YANDEX_API_KEY = os.environ.get("YANDEX_API_KEY", "").strip()
@@ -43,7 +39,6 @@ DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen.db")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("tenderbot")
 
-# ---------- Работа с сайтом ----------
 session = requests.Session()
 session.headers.update({
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -92,7 +87,17 @@ def parse_list(html_text):
     table = soup.find("table", id="auctions-list")
     out = []
     if not table:
+        # ДИАГНОСТИКА: отправляем в Telegram то, что вернул сайт
+        diagnostic = (
+            f"⚠️ ТАБЛИЦА НЕ НАЙДЕНА!\n\n"
+            f"Размер HTML: {len(html_text)} символов\n\n"
+            f"Первые 1500 символов ответа сайта:\n"
+            f"<code>{html.escape(html_text[:1500])}</code>"
+        )
+        tg_send(diagnostic)
+        log.error("Таблица не найдена. Размер HTML: %d", len(html_text))
         return out
+    
     for tr in table.find_all("tr"):
         rel = tr.get("rel")
         tds = tr.find_all("td")
@@ -149,7 +154,6 @@ def fetch_lot_details(lot):
         return empty
 
 
-# ---------- Подбор по словарю ----------
 def norm(s):
     return s.lower().replace("ё", "е")
 
@@ -177,7 +181,6 @@ def match(text):
     return None, []
 
 
-# ---------- ИИ-проверка через YandexGPT ----------
 YANDEX_SYSTEM = """Ты помогаешь компании-поставщику пищевых ингредиентов отбирать тендеры.
 Профиль компании (подходит всё из этого списка):
 - пищевые добавки, в том числе комплексные;
@@ -247,7 +250,6 @@ def yandex_gpt_filter(lots):
     return out
 
 
-# ---------- Telegram ----------
 def tg_send(text):
     for chat in CHAT_IDS:
         try:
@@ -282,7 +284,6 @@ def fmt(lot, icon, note):
     return "\n".join(parts)
 
 
-# ---------- Основной конвейер ----------
 def process(lots):
     sent = 0
     rest = []
