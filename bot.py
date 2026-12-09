@@ -33,7 +33,7 @@ BY_PROXY = os.environ.get("BY_PROXY", "").strip()
 INTERVAL = int(os.environ.get("CHECK_INTERVAL_MIN", "20")) * 60
 YANDEX_MODEL = os.environ.get("YANDEX_MODEL", "yandexgpt-lite")
 
-BASE = "https://icetrade.by"
+BASE = "https://goszakupki.by"
 INDUSTRY_RE = re.compile(r"пищев\w*\s+добавк|ингредиент")
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen.db")
 
