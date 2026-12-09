@@ -1,27 +1,26 @@
 """
-Бот для отслеживания тендеров icetrade.by (с обходом защиты и YandexGPT)
+Бот для отслеживания тендеров goszakupki.by (YandexGPT + словарь)
 """
 import html
 import json
 import logging
 import os
 import re
-import ssl
 import sqlite3
 import sys
 import time
 import urllib3
 
-import cloudscraper
 import requests
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
-from keywords import CUSTOMER_HINTS, NOT_SUITABLE, STRONG, WEAK
-from requests.adapters import HTTPAdapter
-from urllib3.poolmanager import PoolManager
+from keywords import NOT_SUITABLE, STRONG, WEAK
 
-# Отключаем предупреждения SSL
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+try:
+    requests.packages.urllib3.disable_warnings()
+except Exception:
+    pass
 
 load_dotenv()
 
@@ -32,60 +31,33 @@ YANDEX_FOLDER_ID = os.environ.get("YANDEX_FOLDER_ID", "").strip()
 BY_PROXY = os.environ.get("BY_PROXY", "").strip()
 INTERVAL = int(os.environ.get("CHECK_INTERVAL_MIN", "20")) * 60
 YANDEX_MODEL = os.environ.get("YANDEX_MODEL", "yandexgpt-lite")
+TEST_MODE = os.environ.get("TEST_MODE", "").strip() == "1"
 
 BASE = "https://goszakupki.by"
-INDUSTRY_RE = re.compile(r"пищев\w*\s+добавк|ингредиент")
+LIST_URL = BASE + "/tenders/posted"
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen.db")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("tenderbot")
 
-# --- Костыль для обхода ошибки "Cannot set verify_mode to CERT_NONE when check_hostname is enabled" ---
-class NoVerifyAdapter(HTTPAdapter):
-    def init_poolmanager(self, *args, **kwargs):
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        kwargs['ssl_context'] = ctx
-        return super().init_poolmanager(*args, **kwargs)
-
-# Создаём scraper, который обходит защиту сайта
-scraper = cloudscraper.create_scraper(
-    browser={'browser': 'chrome', 'platform': 'windows', 'mobile': False}
-)
-scraper.mount('https://', NoVerifyAdapter())
-scraper.mount('http://', NoVerifyAdapter())
-scraper.verify = False
-
+session = requests.Session()
+session.headers.update({
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+    "Accept-Language": "ru-RU,ru;q=0.9",
+})
 if BY_PROXY:
-    scraper.proxies = {"http": BY_PROXY, "https": BY_PROXY}
+    session.proxies = {"http": BY_PROXY, "https": BY_PROXY}
 
-
-def list_params(page=1):
-    p = [
-        ("search_text", ""), ("search", "Найти"),
-        ("zakup_type[1]", "1"), ("zakup_type[2]", "1"),
-        ("auc_num", ""), ("okrb", ""), ("company_title", ""), ("establishment", "0"),
-        ("period", ""), ("created_from", ""), ("created_to", ""),
-        ("request_end_from", ""), ("request_end_to", ""),
-    ]
-    for t in ["Trade", "eTrade", "Request", "singleSource", "Auction", "Other",
-              "contractingTrades", "socialOrder", "negotiations", "Limited",
-              "twoStageFirst", "twoStageSecond", "Marketing", "MarketingForPrice"]:
-        p.append((f"t[{t}]", "1"))
-    for r in [1, 2, 7, 3, 4, 6, 5]:
-        p.append((f"r[{r}]", str(r)))
-    p += [("sort", "num:desc"), ("onPage", "100")]
-    if page > 1:
-        p.append(("p", str(page)))
-    return p
+# Статусы, при которых тендер уже мёртвый — не присылаем
+DEAD_STATUSES = ["заверш", "отмен", "несостояв", "определение победителя", "подписание договора"]
 
 
 def http_get(url, params=None, tries=3):
     last = None
     for i in range(tries):
         try:
-            r = scraper.get(url, params=params, timeout=40)
+            r = session.get(url, params=params, timeout=40, verify=False)
             r.raise_for_status()
             return r.text
         except Exception as ex:
@@ -95,76 +67,64 @@ def http_get(url, params=None, tries=3):
 
 
 def parse_list(html_text):
+    """Ищем таблицу, в строках которой есть ссылки вида /view/<число>."""
     soup = BeautifulSoup(html_text, "html.parser")
-    table = soup.find("table", id="auctions-list")
-    out = []
-    if not table:
-        diagnostic = (
-            f"⚠️ ТАБЛИЦА НЕ НАЙДЕНА!\n\n"
-            f"Размер HTML: {len(html_text)} символов\n\n"
-            f"Первые 1500 символов ответа сайта:\n"
-            f"<code>{html.escape(html_text[:1500])}</code>"
-        )
-        tg_send(diagnostic)
-        log.error("Таблица не найдена. Размер HTML: %d", len(html_text))
-        return out
+    best = None
+    for t in soup.find_all("table"):
+        n = len(t.find_all("a", href=re.compile(r"/view/\d+")))
+        if best is None or n > best[0]:
+            best = (n, t)
+    if not best or best[0] == 0:
+        return None  # таблица не найдена
 
-    for tr in table.find_all("tr"):
-        rel = tr.get("rel")
+    out = []
+    for tr in best[1].find_all("tr"):
         tds = tr.find_all("td")
-        if not rel or len(tds) < 6:
+        if len(tds) < 6:
             continue
-        a = tds[0].find("a")
+        a = tds[1].find("a", href=re.compile(r"/view/\d+"))
+        if not a:
+            continue
+        href = a["href"]
+        m = re.search(r"/view/(\d+)", href)
+        if not m:
+            continue
+
+        # заказчик = текст ячейки без ссылки
+        clone = BeautifulSoup(str(tds[1]), "html.parser")
+        for x in clone.find_all("a"):
+            x.decompose()
+        customer = clone.get_text(" ", strip=True)
+
+        status = tds[3].get_text(" ", strip=True)
         out.append({
-            "id": int(rel),
-            "title": tds[0].get_text(" ", strip=True),
-            "url": a["href"] if a and a.get("href") else f"{BASE}/tenders/all/view/{rel}",
-            "customer": tds[1].get_text(" ", strip=True),
-            "number": tds[3].get_text(" ", strip=True),
-            "price": tds[4].get_text(" ", strip=True),
-            "deadline": tds[5].get_text(" ", strip=True),
+            "id": int(m.group(1)),
+            "title": a.get_text(" ", strip=True),
+            "url": BASE + href,
+            "customer": customer,
+            "number": tds[0].get_text(" ", strip=True),
+            "procedure": tds[2].get_text(" ", strip=True),
+            "status": status,
+            "deadline": tds[4].get_text(" ", strip=True),
+            "price": tds[5].get_text(" ", strip=True),
+            "dead": any(s in status.lower() for s in DEAD_STATUSES),
         })
     return out
 
 
-def parse_lot(soup):
-    for tag in soup(["script", "style"]):
-        tag.decompose()
-    fields = {}
-    for tr in soup.find_all("tr"):
-        cells = [c.get_text(" ", strip=True) for c in tr.find_all(["td", "th"], recursive=False)]
-        if len(cells) == 2 and cells[0] and cells[1]:
-            fields.setdefault(cells[0], cells[1])
-
-    def get(prefix):
-        return next((v for k, v in fields.items() if prefix in k), "")
-
-    positions = []
-    for table in soup.find_all("table", id="lots_list"):
-        for tr in table.find_all("tr"):
-            cells = [c.get_text(" ", strip=True) for c in tr.find_all(["td", "th"], recursive=False)]
-            if len(cells) >= 3 and cells[0].isdigit():
-                positions.append(f"{cells[1]} ({cells[2]})")
-
-    d = {
-        "procedure": get("Название процедуры"),
-        "industry": get("Отрасль"),
-        "okrb": get("ОКРБ"),
-        "positions": positions,
-    }
-    d["text"] = " ".join([d["procedure"], d["industry"]] + positions)
-    return d
-
-
-def fetch_lot_details(lot):
-    empty = {"procedure": "", "industry": "", "okrb": "", "positions": [], "text": ""}
+def fetch_lot_text(lot):
+    """Дополнительный текст со страницы лота (для поиска по позициям)."""
     try:
-        return parse_lot(BeautifulSoup(http_get(lot["url"], tries=2), "html.parser"))
+        soup = BeautifulSoup(http_get(lot["url"], tries=2), "html.parser")
+        for tag in soup(["script", "style"]):
+            tag.decompose()
+        return soup.get_text(" ", strip=True)[:4000]
     except Exception as ex:
         log.warning("не открылась страница лота %s: %s", lot["id"], ex)
-        return empty
+        return ""
 
 
+# ---------- словарь ----------
 def norm(s):
     return s.lower().replace("ё", "е")
 
@@ -192,6 +152,7 @@ def match(text):
     return None, []
 
 
+# ---------- YandexGPT ----------
 YANDEX_SYSTEM = """Ты помогаешь компании-поставщику пищевых ингредиентов отбирать тендеры.
 Профиль компании (подходит всё из этого списка):
 - пищевые добавки, в том числе комплексные;
@@ -202,8 +163,8 @@ YANDEX_SYSTEM = """Ты помогаешь компании-поставщику
 - лизоцим, низин;
 - ферменты (химозин, липаза, лактаза и др.) и технологические вспомогательные средства для молочной отрасли.
 
-НЕ подходят: транспорт, стройка, ремонт, уборка, оргтехника, запчасти.
-Если лот про другое пищевое сырьё (сахар, мука, соль, специи, подсластители, витамины), ставь "maybe" и в reason назови, что это за ингредиент.
+НЕ подходят: транспорт, стройка, ремонт, уборка, оргтехника, запчасти, одежда, мебель, бумага.
+Если лот про другое пищевое сырьё (сахар, мука, соль, специи, подсластители, витамины, кормовые добавки), ставь "maybe" и в reason назови, что это за ингредиент.
 
 Ответь ТОЛЬКО JSON-массивом без пояснений и без markdown:
 [{"id": 123, "verdict": "yes|maybe|no", "reason": "очень коротко, до 12 слов"}]
@@ -223,17 +184,11 @@ def yandex_gpt_filter(lots):
         batch = lots[i:i + 15]
         payload = "\n".join(
             f'{l["id"]} | {l["title"][:200]} | заказчик: {l["customer"][:80]} | '
-            f'отрасль: {l.get("details", {}).get("industry", "")[:100]} | '
-            f'позиции: {"; ".join(l.get("details", {}).get("positions", []))[:300]} | '
-            f'сработало: {l.get("hint", "")[:100]}'
+            f'процедура: {l["procedure"][:60]} | сработало: {l.get("hint", "")[:100]}'
             for l in batch
         )
-
         url = "https://llm.api.cloud.yandex.net/llm/v1alpha/invoke"
-        headers = {
-            "Authorization": f"Api-Key {YANDEX_API_KEY}",
-            "Content-Type": "application/json",
-        }
+        headers = {"Authorization": f"Api-Key {YANDEX_API_KEY}", "Content-Type": "application/json"}
         data = {
             "modelUri": f"gpt://{YANDEX_FOLDER_ID}/{YANDEX_MODEL}/latest",
             "completionOptions": {"stream": False, "temperature": 0.1, "maxTokens": "2000"},
@@ -245,22 +200,22 @@ def yandex_gpt_filter(lots):
         try:
             resp = requests.post(url, json=data, headers=headers, timeout=30)
             resp.raise_for_status()
-            result = resp.json()
-            text = result["result"]["alternatives"][0]["message"]["text"]
+            text = resp.json()["result"]["alternatives"][0]["message"]["text"]
             text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
-            data_json = json.loads(text)
+            parsed = json.loads(text)
         except Exception as ex:
             log.warning("ошибка ИИ-проверки (YandexGPT): %s", ex)
             continue
 
         by_id = {l["id"]: l for l in batch}
-        for d in data_json:
+        for d in parsed:
             lot = by_id.get(int(d.get("id", -1)))
             if lot and d.get("verdict") in ("yes", "maybe"):
                 out.append((lot, d["verdict"], d.get("reason", "")))
     return out
 
 
+# ---------- Telegram ----------
 def tg_send(text):
     for chat in CHAT_IDS:
         try:
@@ -279,49 +234,43 @@ def tg_send(text):
 def fmt(lot, icon, note):
     esc = html.escape
     title = lot["title"] if len(lot["title"]) < 400 else lot["title"][:400] + "…"
-    d = lot.get("details", {})
-    parts = [
-        f"{icon} <b>{esc(title)}</b>",
-        f"Заказчик: {esc(lot['customer'])}",
-        f"Сумма: {esc(lot['price'])} · предложения до {esc(lot['deadline'])}",
-        f"№ {esc(lot['number'])}",
-    ]
-    if d.get("industry"):
-        parts.append(f"Отрасль: {esc(d['industry'])}")
-    if d.get("positions"):
-        parts.append(f"Позиции: {esc('; '.join(d['positions'])[:500])}")
-    parts.append(esc(note))
-    parts.append(lot["url"])
-    return "\n".join(parts)
+    return (f"{icon} <b>{esc(title)}</b>\n"
+            f"Заказчик: {esc(lot['customer'])}\n"
+            f"Процедура: {esc(lot['procedure'])} · {esc(lot['status'])}\n"
+            f"Сумма: {esc(lot['price'])} · предложения до {esc(lot['deadline'])}\n"
+            f"№ {esc(lot['number'])}\n"
+            f"{esc(note)}\n"
+            f"{lot['url']}")
 
 
+# ---------- конвейер ----------
 def process(lots):
     sent = 0
     rest = []
     for lot in lots:
-        d = fetch_lot_details(lot)
-        time.sleep(1)
-        lot["details"] = d
-        level, found = match(lot["title"])
+        if lot.get("dead"):
+            continue
+        # ищем по заголовку + заказчику + странице лота
+        level, found = match(lot["title"] + " " + lot["customer"])
         src = "в названии"
         if level != "strong":
-            lvl2, found2 = match(d["text"]) if d["text"] else (None, [])
+            page_text = fetch_lot_text(lot)
+            time.sleep(1)
+            lvl2, found2 = match(page_text) if page_text else (None, [])
             if lvl2 == "strong" or (lvl2 and not level):
                 level, found, src = lvl2, found2, "на странице лота"
 
         hint = "; ".join(found)
-        if not level and INDUSTRY_RE.search(norm(d["industry"])):
-            hint = f"отрасль на сайте: {d['industry']}"
-            level = "weak"
-
         if level == "strong":
-            tg_send(fmt(lot, "🟢", f"Найдено {src} → " + hint))
+            tg_send(fmt(lot, "🟢", f"Найдено {src} → {hint}"))
             sent += 1
-        elif level == "weak" and not YANDEX_API_KEY:
-            tg_send(fmt(lot, "🟡", f"Возможно, {src} → " + hint))
-            sent += 1
+        elif level == "weak":
+            lot["hint"] = hint
+            rest.append(lot)
         else:
-            lot["hint"] = hint if level else ""
+            # ни в словаре, ни на странице — тоже отправляем ИИ на всякий
+            # (мало ли, формулировка странная)
+            lot["hint"] = ""
             rest.append(lot)
 
     for lot, verdict, reason in yandex_gpt_filter(rest):
@@ -339,11 +288,11 @@ def db():
 
 def fetch_new(con, first_run):
     new = []
-    for page in range(1, 6):
-        lots = parse_list(http_get(f"{BASE}/search/auctions", params=list_params(page)))
-        if not lots:
+    for page in range(1, 4):  # первые 3 страницы = 60 записей, с запасом
+        lots = parse_list(http_get(LIST_URL, params={"page": page} if page > 1 else None))
+        if lots is None:
             if page == 1:
-                raise RuntimeError("таблица лотов не найдена (сайт изменился или не пускает)")
+                raise RuntimeError("таблица не найдена (сайт изменился или не пускает)")
             break
         seen_ids = {r[0] for r in con.execute(
             f"SELECT id FROM seen WHERE id IN ({','.join('?' * len(lots))})",
@@ -361,9 +310,9 @@ def main():
     if not YANDEX_API_KEY or not YANDEX_FOLDER_ID:
         sys.exit("Заполните YANDEX_API_KEY и YANDEX_FOLDER_ID в переменных окружения")
 
-    # ТЕСТОВЫЙ РЕЖИМ: проверяем все текущие лоты прямо сейчас
-    if True:  # ВАЖНО: после теста поменяйте обратно на if "--test" in sys.argv:
-        lots = parse_list(http_get(f"{BASE}/search/auctions", params=list_params(1)))
+    # Тестовый прогон: TEST_MODE=1 в переменных окружения Bothost
+    if TEST_MODE:
+        lots = parse_list(http_get(LIST_URL)) or []
         log.info("получено лотов: %d", len(lots))
         n = process(lots)
         tg_send(f"Тест завершён: из {len(lots)} последних лотов подошло {n}.")
@@ -372,7 +321,8 @@ def main():
     con = db()
     first_run = con.execute("SELECT COUNT(*) FROM seen").fetchone()[0] == 0
     fails = 0
-    tg_send("✅ Бот запущен и следит за icetrade.by (с ИИ YandexGPT + cloudscraper)")
+    last_diag = 0.0
+    tg_send("✅ Бот запущен и следит за goszakupki.by (с ИИ YandexGPT)")
 
     while True:
         try:
@@ -390,8 +340,16 @@ def main():
         except Exception as ex:
             fails += 1
             log.error("ошибка цикла (%d подряд): %s", fails, ex)
+            if fails == 1 and time.time() - last_diag > 3600:
+                last_diag = time.time()
+                try:
+                    page = http_get(LIST_URL, tries=1)
+                    tg_send(f"⚠️ Ошибка: {ex}\nРазмер HTML: {len(page)}\n"
+                            f"Первые 1000 символов:\n{html.escape(page[:1000])}")
+                except Exception as ex2:
+                    tg_send(f"⚠️ Ошибка: {ex} (диагностика тоже упала: {ex2})")
             if fails == 5:
-                tg_send(f"⚠️ Бот 5 раз подряд не смог получить данные с icetrade.by: {ex}")
+                tg_send(f"⚠️ Бот 5 раз подряд не смог получить данные: {ex}")
         time.sleep(INTERVAL)
 
 
