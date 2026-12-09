@@ -1,30 +1,19 @@
 """
-Бот для отслеживания тендеров icetrade.by (версия с YandexGPT + cloudscraper + SOCKS5)
+Бот для отслеживания тендеров icetrade.by (версия с YandexGPT + HTTP-прокси)
 """
 import html
 import json
 import logging
 import os
 import re
-import ssl
 import sqlite3
 import sys
 import time
-import urllib3
 
-import cloudscraper
 import requests
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from keywords import CUSTOMER_HINTS, NOT_SUITABLE, STRONG, WEAK
-
-# ГЛОБАЛЬНО отключаем SSL-проверку (нужно для SOCKS5 прокси)
-ssl._create_default_https_context = ssl._create_unverified_context
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-try:
-    requests.packages.urllib3.disable_warnings()
-except Exception:
-    pass
 
 load_dotenv()
 
@@ -43,17 +32,15 @@ DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen.db")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("tenderbot")
 
-# Создаём scraper
-scraper = cloudscraper.create_scraper(
-    browser={
-        "browser": "chrome",
-        "platform": "windows",
-        "mobile": False
-    }
-)
+session = requests.Session()
+session.headers.update({
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+    "Accept-Language": "ru-RU,ru;q=0.9",
+})
 
 if BY_PROXY:
-    scraper.proxies = {"http": BY_PROXY, "https": BY_PROXY}
+    session.proxies = {"http": BY_PROXY, "https": BY_PROXY}
 
 
 def list_params(page=1):
@@ -80,7 +67,7 @@ def http_get(url, params=None, tries=3):
     last = None
     for i in range(tries):
         try:
-            r = scraper.get(url, params=params, timeout=40, verify=False)
+            r = session.get(url, params=params, timeout=40)
             r.raise_for_status()
             return r.text
         except Exception as ex:
@@ -103,7 +90,7 @@ def parse_list(html_text):
         tg_send(diagnostic)
         log.error("Таблица не найдена. Размер HTML: %d", len(html_text))
         return out
-    
+
     for tr in table.find_all("tr"):
         rel = tr.get("rel")
         tds = tr.find_all("td")
@@ -366,7 +353,7 @@ def main():
     con = db()
     first_run = con.execute("SELECT COUNT(*) FROM seen").fetchone()[0] == 0
     fails = 0
-    tg_send("✅ Бот запущен и следит за icetrade.by (с ИИ YandexGPT + cloudscraper + SOCKS5)")
+    tg_send("✅ Бот запущен и следит за icetrade.by (с ИИ YandexGPT + HTTP-прокси)")
 
     while True:
         try:
