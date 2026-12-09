@@ -1,5 +1,7 @@
 """
 Бот для отслеживания тендеров icetrade.by (версия с YandexGPT)
+Запуск:  python bot.py          - работать постоянно
+         python bot.py --test   - прогнать текущую страницу и прислать совпадения
 """
 import html
 import json
@@ -16,11 +18,16 @@ from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from keywords import CUSTOMER_HINTS, NOT_SUITABLE, STRONG, WEAK
 
+# Отключаем предупреждения SSL (нужно для SOCKS-прокси)
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-requests.packages.urllib3.disable_warnings()
+try:
+    requests.packages.urllib3.disable_warnings()
+except Exception:
+    pass
 
 load_dotenv()
 
+# ================= НАСТРОЙКИ =================
 TG_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
 CHAT_IDS = [c.strip() for c in os.environ.get("TELEGRAM_CHAT_IDS", "").split(",") if c.strip()]
 YANDEX_API_KEY = os.environ.get("YANDEX_API_KEY", "").strip()
@@ -36,6 +43,7 @@ DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen.db")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("tenderbot")
 
+# ---------- Работа с сайтом ----------
 session = requests.Session()
 session.headers.update({
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -47,13 +55,16 @@ if BY_PROXY:
 
 
 def list_params(page=1):
-    p = [("search_text", ""), ("search", "Найти"), ("zakup_type[1]", "1"), ("zakup_type[2]", "1"),
-         ("auc_num", ""), ("okrb", ""), ("company_title", ""), ("establishment", "0"),
-         ("period", ""), ("created_from", ""), ("created_to", ""),
-         ("request_end_from", ""), ("request_end_to", "")]
-    for t in ["Trade", "eTrade", "Request", "singleSource", "Auction", "Other", "contractingTrades",
-              "socialOrder", "negotiations", "Limited", "twoStageFirst", "twoStageSecond",
-              "Marketing", "MarketingForPrice"]:
+    p = [
+        ("search_text", ""), ("search", "Найти"),
+        ("zakup_type[1]", "1"), ("zakup_type[2]", "1"),
+        ("auc_num", ""), ("okrb", ""), ("company_title", ""), ("establishment", "0"),
+        ("period", ""), ("created_from", ""), ("created_to", ""),
+        ("request_end_from", ""), ("request_end_to", ""),
+    ]
+    for t in ["Trade", "eTrade", "Request", "singleSource", "Auction", "Other",
+              "contractingTrades", "socialOrder", "negotiations", "Limited",
+              "twoStageFirst", "twoStageSecond", "Marketing", "MarketingForPrice"]:
         p.append((f"t[{t}]", "1"))
     for r in [1, 2, 7, 3, 4, 6, 5]:
         p.append((f"r[{r}]", str(r)))
@@ -138,6 +149,7 @@ def fetch_lot_details(lot):
         return empty
 
 
+# ---------- Подбор по словарю ----------
 def norm(s):
     return s.lower().replace("ё", "е")
 
@@ -165,6 +177,7 @@ def match(text):
     return None, []
 
 
+# ---------- ИИ-проверка через YandexGPT ----------
 YANDEX_SYSTEM = """Ты помогаешь компании-поставщику пищевых ингредиентов отбирать тендеры.
 Профиль компании (подходит всё из этого списка):
 - пищевые добавки, в том числе комплексные;
@@ -234,6 +247,7 @@ def yandex_gpt_filter(lots):
     return out
 
 
+# ---------- Telegram ----------
 def tg_send(text):
     for chat in CHAT_IDS:
         try:
@@ -268,6 +282,7 @@ def fmt(lot, icon, note):
     return "\n".join(parts)
 
 
+# ---------- Основной конвейер ----------
 def process(lots):
     sent = 0
     rest = []
