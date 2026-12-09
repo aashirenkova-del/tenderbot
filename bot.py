@@ -1,6 +1,6 @@
 """
-Бот для отслеживания тендеров goszakupki.by (YandexGPT + словарь)
-Версия 5 — устойчивый парсер + прогрев сессии
+Бот для отслеживания тендеров goszakupki.by (AI Studio + словарь)
+Финальная версия 7
 """
 import html
 import json
@@ -31,8 +31,10 @@ YANDEX_API_KEY = os.environ.get("YANDEX_API_KEY", "").strip()
 YANDEX_FOLDER_ID = os.environ.get("YANDEX_FOLDER_ID", "").strip()
 BY_PROXY = os.environ.get("BY_PROXY", "").strip()
 INTERVAL = int(os.environ.get("CHECK_INTERVAL_MIN", "20")) * 60
-YANDEX_MODEL = os.environ.get("YANDEX_MODEL", "yandexgpt-lite")
-TEST_MODE = os.environ.get("TEST_MODE", "").strip() == "1"
+# Модель AI Studio: yandexgpt-5.1-lite (быстрая/дешёвая) или yandexgpt-5.1-pro (умнее)
+YANDEX_MODEL = os.environ.get("YANDEX_MODEL", "yandexgpt-5.1-lite")
+# AI Studio использует OpenAI-совместимый endpoint
+AI_STUDIO_URL = "https://api.ai.studio.yandex.ru/v1/chat/completions"
 
 BASE = "https://goszakupki.by"
 LIST_URL = BASE + "/tenders/posted"
@@ -46,7 +48,6 @@ session.headers.update({
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
     "Accept-Language": "ru-RU,ru;q=0.9",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 })
 if BY_PROXY:
     session.proxies = {"http": BY_PROXY, "https": BY_PROXY}
@@ -68,20 +69,7 @@ def http_get(url, params=None, tries=3):
     raise last
 
 
-def warmup():
-    """Получаем куки через главную страницу, чтобы сайт не редиректил на вход."""
-    try:
-        session.get(BASE + "/", timeout=30, verify=False)
-        time.sleep(2)
-    except Exception as ex:
-        log.warning("прогрев не удался: %s", ex)
-
-
 def parse_list(html_text):
-    """
-    Ищем ВСЕ ссылки на тендеры где угодно в HTML и для каждой
-    извлекаем контекст из ближайшей строки таблицы.
-    """
     soup = BeautifulSoup(html_text, "html.parser")
     out = []
     seen_ids = set()
@@ -99,7 +87,6 @@ def parse_list(html_text):
         if not title:
             continue
 
-        # Поднимаемся к строке <tr>
         tr = a.find_parent("tr")
         number = ""
         customer = ""
@@ -111,28 +98,22 @@ def parse_list(html_text):
         if tr:
             tds = tr.find_all(["td", "th"])
             if tds:
-                # Номер закупки (auc...) — ищем в любой ячейке
                 for td in tds:
                     mt = re.search(r"auc\d+", td.get_text(" ", strip=True))
                     if mt:
                         number = mt.group(0)
                         break
 
-                # Организация — ячейка со ссылкой: текст ДО ссылки
                 cell_with_link = a.find_parent(["td", "th"])
                 if cell_with_link:
                     clone = BeautifulSoup(str(cell_with_link), "html.parser")
                     for x in clone.find_all("a"):
                         x.decompose()
                     org = clone.get_text(" ", strip=True)
-                    # Убираем "в ГИАС: ..." и "в ИС «Тендеры»: ..."
                     org = re.sub(r"в\s+(ГИАС|ИС)\s*[«Тендеры\s:]*\d+", "", org).strip()
-                    # Организация обычно в кавычках или перед названием
                     customer = org[:200]
 
-                # Остальные ячейки по порядку после ячейки с ссылкой
                 other_cells = [td.get_text(" ", strip=True) for td in tds if td is not cell_with_link]
-                # Процедура — первая оставшаяся, похожая на вид процедуры
                 for txt in other_cells:
                     low = txt.lower()
                     if any(k in low for k in ["аукцион", "запрос", "конкурс", "заявка", "источник", "процедура"]):
@@ -147,7 +128,7 @@ def parse_list(html_text):
                     elif re.search(r"\d{2}\.\d{2}\.\d{4}", txt):
                         if not deadline:
                             deadline = txt
-                    elif "byn" in low or re.search(r"\d[\d\s.,]*byn", low):
+                    elif "byn" in low:
                         if not price:
                             price = txt
 
@@ -165,22 +146,6 @@ def parse_list(html_text):
         })
 
     return out
-
-
-def diagnose(html_text):
-    """Если тендеров нет — отправляем диагностику."""
-    soup = BeautifulSoup(html_text, "html.parser")
-    title = soup.title.get_text(strip=True) if soup.title else "?"
-    n_links = len(soup.find_all("a", href=LINK_RE))
-    n_tables = len(soup.find_all("table"))
-    return (f"🔎 Диагностика\n"
-            f"Заголовок страницы: {title}\n"
-            f"Размер HTML: {len(html_text)}\n"
-            f"Ссылок на тендеры: {n_links}\n"
-            f"Таблиц: {n_tables}\n"
-            f"Есть 'Вход': {'ДА' if 'Вход' in html_text else 'НЕТ'}\n"
-            f"Есть 'auc': {'ДА' if 'auc' in html_text else 'НЕТ'}\n\n"
-            f"Первые 800 символов:\n{html.escape(html_text[:800])}")
 
 
 def fetch_lot_text(lot):
@@ -255,24 +220,28 @@ def yandex_gpt_filter(lots):
             f'процедура: {l["procedure"][:60]} | сработало: {l.get("hint", "")[:100]}'
             for l in batch
         )
-        url = "https://llm.api.cloud.yandex.net/llm/v1alpha/invoke"
-        headers = {"Authorization": f"Api-Key {YANDEX_API_KEY}", "Content-Type": "application/json"}
+        headers = {
+            "Authorization": f"Bearer {YANDEX_API_KEY}",
+            "Content-Type": "application/json",
+            "x-folder-id": YANDEX_FOLDER_ID,
+        }
         data = {
-            "modelUri": f"gpt://{YANDEX_FOLDER_ID}/{YANDEX_MODEL}/latest",
-            "completionOptions": {"stream": False, "temperature": 0.1, "maxTokens": "2000"},
+            "model": YANDEX_MODEL,
             "messages": [
-                {"role": "system", "text": system},
-                {"role": "user", "text": f"Список лотов для проверки:\n{payload}"},
+                {"role": "system", "content": system},
+                {"role": "user", "content": f"Список лотов для проверки:\n{payload}"},
             ],
+            "temperature": 0.1,
+            "max_tokens": 2000,
         }
         try:
-            resp = requests.post(url, json=data, headers=headers, timeout=30)
+            resp = requests.post(AI_STUDIO_URL, json=data, headers=headers, timeout=60)
             resp.raise_for_status()
-            text = resp.json()["result"]["alternatives"][0]["message"]["text"]
+            text = resp.json()["choices"][0]["message"]["content"]
             text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
             parsed = json.loads(text)
         except Exception as ex:
-            log.warning("ошибка ИИ-проверки (YandexGPT): %s", ex)
+            log.warning("ошибка ИИ-проверки (AI Studio): %s", ex)
             continue
 
         by_id = {l["id"]: l for l in batch}
@@ -356,7 +325,7 @@ def fetch_new(con, first_run):
         lots = parse_list(html_text)
         if not lots:
             if page == 1:
-                raise RuntimeError("тендеры не найдены:\n" + diagnose(html_text))
+                raise RuntimeError("тендеры не найдены (сайт изменился или не пускает)")
             break
         seen_ids = {r[0] for r in con.execute(
             f"SELECT id FROM seen WHERE id IN ({','.join('?' * len(lots))})",
@@ -374,24 +343,10 @@ def main():
     if not YANDEX_API_KEY or not YANDEX_FOLDER_ID:
         sys.exit("Заполните YANDEX_API_KEY и YANDEX_FOLDER_ID в переменных окружения")
 
-    warmup()
-
-    if TEST_MODE:
-        html_text = http_get(LIST_URL)
-        lots = parse_list(html_text)
-        if not lots:
-            tg_send(f"❌ Тендеры не найдены!\n{diagnose(html_text)}")
-            return
-        log.info("получено лотов: %d", len(lots))
-        n = process(lots)
-        tg_send(f"Тест завершён: из {len(lots)} последних лотов подошло {n}.")
-        return
-
     con = db()
     first_run = con.execute("SELECT COUNT(*) FROM seen").fetchone()[0] == 0
     fails = 0
-    last_diag = 0.0
-    tg_send("✅ Бот запущен и следит за goszakupki.by (с ИИ YandexGPT)")
+    tg_send("✅ Бот запущен и следит за goszakupki.by (с ИИ AI Studio)")
 
     while True:
         try:
@@ -409,16 +364,6 @@ def main():
         except Exception as ex:
             fails += 1
             log.error("ошибка цикла (%d подряд): %s", fails, ex)
-            if fails == 1 and time.time() - last_diag > 3600:
-                last_diag = time.time()
-                try:
-                    warmup()
-                    page = http_get(LIST_URL, tries=1)
-                    lots = parse_list(page)
-                    tg_send(f"⚠️ Ошибка: {ex}\n\nПовторная проверка: найдено {len(lots)} лотов\n"
-                            f"{diagnose(page)}")
-                except Exception as ex2:
-                    tg_send(f"⚠️ Ошибка: {ex} (диагностика тоже упала: {ex2})")
             if fails == 5:
                 tg_send(f"⚠️ Бот 5 раз подряд не смог получить данные: {ex}")
         time.sleep(INTERVAL)
