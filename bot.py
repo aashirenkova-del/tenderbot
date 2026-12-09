@@ -1,6 +1,6 @@
 """
 Бот для отслеживания тендеров goszakupki.by (YandexGPT 5.1 + словарь)
-Финальная версия — с режимом FORCE_TEST для end-to-end проверки
+Финальная версия — охват 100 лотов (5 страниц)
 """
 import html
 import json
@@ -355,7 +355,7 @@ def db():
 
 def fetch_new(con, first_run):
     new = []
-    for page in range(1, 4):
+    for page in range(1, 6):
         params = {"page": page} if page > 1 else None
         html_text = http_get(LIST_URL, params=params)
         lots = parse_list(html_text)
@@ -373,13 +373,13 @@ def fetch_new(con, first_run):
             [l["id"] for l in lots])}
         fresh = [l for l in lots if l["id"] not in seen_ids]
         new += fresh
-        if len(fresh) < len(lots) or first_run:
+        if len(fresh) < len(lots):
             break
     return new
 
 
 def run_force_test():
-    """End-to-end тест: прогоняет текущие 20 лотов через весь конвейер."""
+    """End-to-end тест: прогоняет текущие лоты через весь конвейер."""
     log.info("=== FORCE_TEST: начинаю end-to-end проверку ===")
     tg_send("🧪 Запуск end-to-end теста...")
 
@@ -401,7 +401,7 @@ def run_force_test():
         f"Проверено лотов: {len(lots)}\n"
         f"Подходящих найдено: {n}\n"
         f"Статус ИИ: {ai_status}\n"
-        f"Если n=0 — это нормально (среди случайных 20 лотов может не быть пищевых добавок)"
+        f"Если n=0 — это нормально (среди случайных лотов может не быть пищевых добавок)"
     )
     log.info("=== FORCE_TEST: завершено, отправлено %d ===", n)
 
