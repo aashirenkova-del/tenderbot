@@ -1,5 +1,6 @@
 """
 Бот для отслеживания тендеров goszakupki.by (YandexGPT + словарь)
+Версия 2 — универсальный парсер таблицы
 """
 import html
 import json
@@ -67,49 +68,125 @@ def http_get(url, params=None, tries=3):
 
 
 def parse_list(html_text):
-    """Ищем таблицу, в строках которой есть ссылки вида /view/<число>."""
+    """
+    Универсальный парсер: ищем любую таблицу, где есть ссылки вида /.../view/число.
+    Возвращает список лотов или None, если таблиц нет.
+    """
     soup = BeautifulSoup(html_text, "html.parser")
-    best = None
-    for t in soup.find_all("table"):
-        n = len(t.find_all("a", href=re.compile(r"/view/\d+")))
-        if best is None or n > best[0]:
-            best = (n, t)
-    if not best or best[0] == 0:
-        return None  # таблица не найдена
+
+    # Ищем все таблицы, считаем в каждой количество ссылок на тендеры
+    best_table = None
+    best_count = 0
+    for table in soup.find_all("table"):
+        links = table.find_all("a", href=re.compile(r"/view/\d+"))
+        if len(links) > best_count:
+            best_count = len(links)
+            best_table = table
+
+    if best_table is None or best_count == 0:
+        # Диагностика: отправим в Telegram фрагмент HTML для анализа
+        return None, html_text[:3000]
 
     out = []
-    for tr in best[1].find_all("tr"):
+    for tr in best_table.find_all("tr"):
         tds = tr.find_all("td")
-        if len(tds) < 6:
+        if len(tds) < 4:
             continue
-        a = tds[1].find("a", href=re.compile(r"/view/\d+"))
-        if not a:
+
+        # Ищем ссылку на тендер в любой ячейке
+        link = None
+        for td in tds:
+            a = td.find("a", href=re.compile(r"/view/\d+"))
+            if a:
+                link = a
+                break
+        if not link:
             continue
-        href = a["href"]
+
+        href = link.get("href", "")
         m = re.search(r"/view/(\d+)", href)
         if not m:
             continue
 
-        # заказчик = текст ячейки без ссылки
-        clone = BeautifulSoup(str(tds[1]), "html.parser")
-        for x in clone.find_all("a"):
-            x.decompose()
+        tender_id = int(m.group(1))
+
+        # Извлекаем текст из ячеек
+        def cell_text(idx):
+            if idx < len(tds):
+                return tds[idx].get_text(" ", strip=True)
+            return ""
+
+        # Номер закупки — первая ячейка
+        number = cell_text(0)
+
+        # Заголовок — текст ссылки
+        title = link.get_text(" ", strip=True)
+
+        # Заказчик — текст второй ячейки БЕЗ ссылки
+        customer_td = tds[1] if len(tds) > 1 else tds[0]
+        clone = BeautifulSoup(str(customer_td), "html.parser")
+        for a_tag in clone.find_all("a"):
+            a_tag.decompose()
         customer = clone.get_text(" ", strip=True)
 
-        status = tds[3].get_text(" ", strip=True)
+        # Вид процедуры, статус, дата, цена — по порядку
+        # Структура может быть разной, берём по содержимому
+        all_texts = [td.get_text(" ", strip=True) for td in tds]
+
+        procedure = ""
+        status = ""
+        deadline = ""
+        price = ""
+
+        for txt in all_texts:
+            if re.match(r"^\d{2}\.\d{2}\.\d{4}$", txt):
+                deadline = txt
+            elif re.search(r"\d", txt) and ("byn" in txt.lower() or "BYN" in txt or re.match(r"^[\d\s.,]+$", txt.replace(" ", ""))):
+                price = txt
+            elif txt in ["Подача предложений", "Подача документов/сведений", "Рассмотрение предложений",
+                         "Проводятся торги", "Ожидание торгов", "Определение победителя",
+                         "Подписание договора", "Завершен", "Отменен", "Признан несостоявшимся",
+                         "Предварительный отбор", "Утверждение конкурсных документов",
+                         "Различен по лотам", "Приостановлен", "Выбран продавец (поставщик)",
+                         "Рассмотрение документов/сведений", "Завершен без выбора"]:
+                status = txt
+
+        # Вид процедуры — то, что не попало в другие категории
+        known_kinds = ["Электронный аукцион", "Запрос ценовых предложений", "Открытый конкурс",
+                       "Двухэтапный конкурс", "Заявка о ценах", "Заявка (запрос) о предоставлении сведений",
+                       "Конкурс с ограниченным участием", "Закупка из одного источника",
+                       "Иной вид процедуры"]
+        for txt in all_texts:
+            for kind in known_kinds:
+                if kind in txt:
+                    procedure = txt
+                    break
+
+        # Если не нашли статус/цену/дату по точному совпадению — берём по позициям
+        # Обычно: [номер, организация+название, процедура, статус, дата, цена]
+        if not procedure and len(tds) >= 3:
+            procedure = cell_text(2)
+        if not status and len(tds) >= 4:
+            status = cell_text(3)
+        if not deadline and len(tds) >= 5:
+            deadline = cell_text(4)
+        if not price and len(tds) >= 6:
+            price = cell_text(5)
+
         out.append({
-            "id": int(m.group(1)),
-            "title": a.get_text(" ", strip=True),
+            "id": tender_id,
+            "title": title,
             "url": BASE + href,
             "customer": customer,
-            "number": tds[0].get_text(" ", strip=True),
-            "procedure": tds[2].get_text(" ", strip=True),
+            "number": number,
+            "procedure": procedure,
             "status": status,
-            "deadline": tds[4].get_text(" ", strip=True),
-            "price": tds[5].get_text(" ", strip=True),
+            "deadline": deadline,
+            "price": price,
             "dead": any(s in status.lower() for s in DEAD_STATUSES),
         })
-    return out
+
+    return out, None
 
 
 def fetch_lot_text(lot):
@@ -250,7 +327,6 @@ def process(lots):
     for lot in lots:
         if lot.get("dead"):
             continue
-        # ищем по заголовку + заказчику + странице лота
         level, found = match(lot["title"] + " " + lot["customer"])
         src = "в названии"
         if level != "strong":
@@ -268,8 +344,6 @@ def process(lots):
             lot["hint"] = hint
             rest.append(lot)
         else:
-            # ни в словаре, ни на странице — тоже отправляем ИИ на всякий
-            # (мало ли, формулировка странная)
             lot["hint"] = ""
             rest.append(lot)
 
@@ -288,11 +362,12 @@ def db():
 
 def fetch_new(con, first_run):
     new = []
-    for page in range(1, 4):  # первые 3 страницы = 60 записей, с запасом
-        lots = parse_list(http_get(LIST_URL, params={"page": page} if page > 1 else None))
+    for page in range(1, 4):
+        html_text = http_get(LIST_URL, params={"page": page} if page > 1 else None)
+        lots, diag = parse_list(html_text)
         if lots is None:
             if page == 1:
-                raise RuntimeError("таблица не найдена (сайт изменился или не пускает)")
+                raise RuntimeError(f"таблица не найдена. Диагностика:\n{diag}")
             break
         seen_ids = {r[0] for r in con.execute(
             f"SELECT id FROM seen WHERE id IN ({','.join('?' * len(lots))})",
@@ -310,9 +385,13 @@ def main():
     if not YANDEX_API_KEY or not YANDEX_FOLDER_ID:
         sys.exit("Заполните YANDEX_API_KEY и YANDEX_FOLDER_ID в переменных окружения")
 
-    # Тестовый прогон: TEST_MODE=1 в переменных окружения Bothost
     if TEST_MODE:
-        lots = parse_list(http_get(LIST_URL)) or []
+        html_text = http_get(LIST_URL)
+        lots, diag = parse_list(html_text)
+        if lots is None:
+            tg_send(f"❌ Таблица не найдена!\nРазмер HTML: {len(html_text)}\n"
+                    f"Первые 2000 символов:\n{html.escape(html_text[:2000])}")
+            return
         log.info("получено лотов: %d", len(lots))
         n = process(lots)
         tg_send(f"Тест завершён: из {len(lots)} последних лотов подошло {n}.")
