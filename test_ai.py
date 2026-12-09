@@ -1,5 +1,5 @@
 """
-Проверка связи с Yandex AI Studio — перебор вариантов URL и моделей
+Проверка связи с YandexGPT — с правильным форматом Api-Key
 """
 import os
 import json
@@ -16,7 +16,7 @@ API_KEY = os.environ.get("YANDEX_API_KEY", "").strip()
 FOLDER_ID = os.environ.get("YANDEX_FOLDER_ID", "").strip()
 
 print("=" * 60)
-print("ТЕСТ YANDEX AI STUDIO — перебор вариантов")
+print("ТЕСТ YANDEXGPT (Api-Key формат)")
 print("=" * 60)
 print(f"API_KEY:    {API_KEY[:8]}...{API_KEY[-4:] if len(API_KEY) > 12 else ''}")
 print(f"FOLDER_ID:  {FOLDER_ID}")
@@ -26,98 +26,71 @@ if not API_KEY or not FOLDER_ID:
     print("❌ Не заданы API_KEY или FOLDER_ID")
     exit(1)
 
-# Варианты URL для проверки
-URLS = [
-    "https://api.ai.studio.yandex.net/v1/chat/completions",
-    "https://api.ai.studio.yandex.ru/v1/chat/completions",
-    "https://llm.api.cloud.yandex.net/llm/v1alpha/invoke",
-]
-
-# Варианты моделей
-MODELS = [
-    "yandexgpt-5.1-lite",
-    "yandexgpt-5.1-pro",
-    "yandexgpt-lite",
-    "yandexgpt-pro",
-]
-
-headers_base = {
+# Правильный заголовок для API-ключа AQVN...
+headers = {
+    "Authorization": f"Api-Key {API_KEY}",
     "Content-Type": "application/json",
 }
 
-# Сначала определяем формат ключа
-if API_KEY.startswith("AQVN") or API_KEY.startswith("AQVJ"):
-    print("🔑 Ключ формата IAM (старый Yandex Cloud)")
-    auth_header = {"Authorization": f"Bearer {API_KEY}"}
-    use_folder = True
-elif API_KEY.startswith("ycp_") or API_KEY.startswith("y1_"):
-    print("🔑 Ключ формата AI Studio (новый)")
-    auth_header = {"Authorization": f"Bearer {API_KEY}"}
-    use_folder = False
-else:
-    print(f"🔑 Неизвестный формат ключа (начинается с {API_KEY[:4]})")
-    auth_header = {"Authorization": f"Bearer {API_KEY}"}
-    use_folder = True
-
-for url in URLS:
-    print(f"\n--- Проверяем URL: {url} ---")
-    for model in MODELS:
-        headers = {**headers_base, **auth_header}
-        if use_folder:
-            headers["x-folder-id"] = FOLDER_ID
-
-        if "llm.api.cloud.yandex.net" in url:
-            # Старый формат запроса
-            data = {
-                "modelUri": f"gpt://{FOLDER_ID}/{model}/latest",
-                "completionOptions": {"stream": False, "temperature": 0.1, "maxTokens": "50"},
-                "messages": [
-                    {"role": "system", "text": "Отвечай одним словом."},
-                    {"role": "user", "text": "Какого цвета небо?"},
-                ],
-            }
+# Вариант 1: Старый endpoint YandexGPT (должен работать с Api-Key)
+print("--- Вариант 1: llm.api.cloud.yandex.net (старый API) ---")
+for model in ["yandexgpt-lite", "yandexgpt-pro", "yandexgpt-lite:3.0"]:
+    data = {
+        "modelUri": f"gpt://{FOLDER_ID}/{model}/latest",
+        "completionOptions": {"stream": False, "temperature": 0.1, "maxTokens": "50"},
+        "messages": [
+            {"role": "system", "text": "Отвечай одним словом."},
+            {"role": "user", "text": "Какого цвета небо?"},
+        ],
+    }
+    try:
+        r = requests.post(
+            "https://llm.api.cloud.yandex.net/llm/v1alpha/invoke",
+            json=data, headers=headers, timeout=30, verify=False
+        )
+        if r.status_code == 200:
+            result = r.json()
+            text = result["result"]["alternatives"][0]["message"]["text"]
+            print(f"  ✅ {model} → ОТВЕТ: {text}")
+            print(f"\n🎉 НАЙДЕНО! Используйте:")
+            print(f"  URL: https://llm.api.cloud.yandex.net/llm/v1alpha/invoke")
+            print(f"  MODEL: {model}")
+            print(f"  FORMAT: старый (modelUri)")
+            exit(0)
         else:
-            # OpenAI-совместимый формат
-            data = {
-                "model": model,
-                "messages": [
-                    {"role": "system", "content": "Отвечай одним словом."},
-                    {"role": "user", "content": "Какого цвета небо?"},
-                ],
-                "temperature": 0.1,
-                "max_tokens": 50,
-            }
+            print(f"  ❌ {model} → {r.status_code}: {r.text[:150]}")
+    except Exception as ex:
+        print(f"  ❌ {model} → ОШИБКА: {ex}")
 
-        try:
-            r = requests.post(url, json=data, headers=headers, timeout=30, verify=False)
-            status = r.status_code
-            if status == 200:
-                result = r.json()
-                # Пробуем оба формата ответа
-                text = ""
-                if "choices" in result:
-                    text = result["choices"][0]["message"].get("content", "")
-                elif "result" in result:
-                    text = result["result"]["alternatives"][0]["message"].get("text", "")
-                
-                print(f"  ✅ {model} → ОТВЕТ: {text}")
-                print(f"\n🎉 НАЙДЕНО! Используйте:")
-                print(f"  URL: {url}")
-                print(f"  MODEL: {model}")
-                exit(0)
-            elif status == 404:
-                print(f"  ❌ {model} → 404 (не найдено)")
-            elif status == 401 or status == 403:
-                print(f"  ❌ {model} → {status} (проблема с ключом/папкой)")
-            elif status == 400:
-                err = r.text[:150]
-                print(f"  ❌ {model} → 400: {err}")
-            else:
-                print(f"  ❌ {model} → {status}: {r.text[:100]}")
-        except Exception as ex:
-            print(f"  ❌ {model} → ОШИБКА: {ex}")
+# Вариант 2: Новый endpoint AI Studio (тоже с Api-Key)
+print("\n--- Вариант 2: api.ai.studio.yandex.ru (новый AI Studio) ---")
+for model in ["yandexgpt-5.1-lite", "yandexgpt-5.1-pro", "yandexgpt-lite"]:
+    data = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": "Отвечай одним словом."},
+            {"role": "user", "content": "Какого цвета небо?"},
+        ],
+        "temperature": 0.1,
+        "max_tokens": 50,
+    }
+    try:
+        r = requests.post(
+            "https://api.ai.studio.yandex.ru/v1/chat/completions",
+            json=data, headers=headers, timeout=30, verify=False
+        )
+        if r.status_code == 200:
+            result = r.json()
+            text = result["choices"][0]["message"]["content"]
+            print(f"  ✅ {model} → ОТВЕТ: {text}")
+            print(f"\n🎉 НАЙДЕНО! Используйте:")
+            print(f"  URL: https://api.ai.studio.yandex.ru/v1/chat/completions")
+            print(f"  MODEL: {model}")
+            print(f"  FORMAT: новый (OpenAI-совместимый)")
+            exit(0)
+        else:
+            print(f"  ❌ {model} → {r.status_code}: {r.text[:150]}")
+    except Exception as ex:
+        print(f"  ❌ {model} → ОШИБКА: {ex}")
 
-print("\n😔 Ни один вариант не сработал. Проверьте:")
-print("  1. API ключ (создан ли в AI Studio)")
-print("  2. Folder ID (совпадает ли с адресной строкой)")
-print("  3. Включён ли YandexGPT в вашем аккаунте")
+print("\n😔 Ни один вариант не сработал.")
