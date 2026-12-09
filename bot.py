@@ -1,6 +1,6 @@
 """
 Бот для отслеживания тендеров goszakupki.by (AI Studio + словарь)
-Версия 10 — РАБОЧАЯ версия парсера (как было, когда находило 20 лотов)
+Версия 11 — финальная: парсер + прогрев сессии + fallback ИИ
 """
 import html
 import json
@@ -36,7 +36,8 @@ AI_STUDIO_URL = "https://api.ai.studio.yandex.ru/v1/chat/completions"
 
 BASE = "https://goszakupki.by"
 LIST_URL = BASE + "/tenders/posted"
-DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen.db")
+DATA_DIR = os.environ.get("DATA_DIR", os.path.dirname(os.path.abspath(__file__)))
+DB_PATH = os.path.join(DATA_DIR, "seen.db")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("tenderbot")
@@ -67,7 +68,20 @@ def http_get(url, params=None, tries=3):
     raise last
 
 
-# ===== РАБОЧИЙ ПАРСЕР (тот, что находил 20 лотов) =====
+def warmup():
+    """Получаем куки на главной, иначе /tenders/posted редиректит на страницу входа."""
+    try:
+        session.get(BASE + "/", timeout=30, verify=False)
+        time.sleep(2)
+        log.info("сессия прогрета")
+    except Exception as ex:
+        log.warning("прогрев не удался: %s", ex)
+
+
+def looks_like_login(html_text):
+    return ("Вход" in html_text and "auc" not in html_text) or "/site/login" in html_text
+
+
 def parse_list(html_text):
     soup = BeautifulSoup(html_text, "html.parser")
     out = []
@@ -87,24 +101,17 @@ def parse_list(html_text):
             continue
 
         tr = a.find_parent("tr")
-        number = ""
-        customer = ""
-        procedure = ""
-        status = ""
-        deadline = ""
-        price = ""
+        number = customer = procedure = status = deadline = price = ""
 
         if tr:
             tds = tr.find_all(["td", "th"])
             if tds:
-                # Номер закупки
                 for td in tds:
                     mt = re.search(r"auc\d+", td.get_text(" ", strip=True))
                     if mt:
                         number = mt.group(0)
                         break
 
-                # Организация — текст ячейки без ссылки
                 cell_with_link = a.find_parent(["td", "th"])
                 if cell_with_link:
                     clone = BeautifulSoup(str(cell_with_link), "html.parser")
@@ -114,7 +121,6 @@ def parse_list(html_text):
                     org = re.sub(r"в\s+(ГИАС|ИС)\s*[«Тендеры\s:]*\d+", "", org).strip()
                     customer = org[:200]
 
-                # Остальные ячейки
                 other_cells = [td.get_text(" ", strip=True) for td in tds if td is not cell_with_link]
                 for txt in other_cells:
                     low = txt.lower()
@@ -207,14 +213,18 @@ YANDEX_SYSTEM = """Ты помогаешь компании-поставщику
 
 
 def yandex_gpt_filter(lots):
+    """Возвращает (подходящие_лоты, id_обработанных_ИИ, ai_ok)."""
     if not YANDEX_API_KEY or not YANDEX_FOLDER_ID or not lots:
-        return []
+        return [], set(), True
 
     system = YANDEX_SYSTEM
     if NOT_SUITABLE:
         system += "\nЯвно НЕ подходит компании: " + "; ".join(NOT_SUITABLE) + "."
 
     out = []
+    processed = set()
+    ai_ok = True
+
     for i in range(0, len(lots), 15):
         batch = lots[i:i + 15]
         payload = "\n".join(
@@ -244,14 +254,20 @@ def yandex_gpt_filter(lots):
             parsed = json.loads(text)
         except Exception as ex:
             log.warning("ошибка ИИ-проверки (AI Studio): %s", ex)
+            ai_ok = False
             continue
 
         by_id = {l["id"]: l for l in batch}
         for d in parsed:
-            lot = by_id.get(int(d.get("id", -1)))
+            try:
+                lid = int(d.get("id", -1))
+            except Exception:
+                continue
+            processed.add(lid)
+            lot = by_id.get(lid)
             if lot and d.get("verdict") in ("yes", "maybe"):
                 out.append((lot, d["verdict"], d.get("reason", "")))
-    return out
+    return out, processed, ai_ok
 
 
 def tg_send(text):
@@ -307,10 +323,18 @@ def process(lots):
             lot["hint"] = ""
             rest.append(lot)
 
-    for lot, verdict, reason in yandex_gpt_filter(rest):
+    ai_results, processed, ai_ok = yandex_gpt_filter(rest)
+    for lot, verdict, reason in ai_results:
         icon = "🤖🟢" if verdict == "yes" else "🤖🟡"
         tg_send(fmt(lot, icon, f"ИИ: {reason}"))
         sent += 1
+
+    # Fallback: если ИИ упал — не теряем слабые совпадения, шлём их сами
+    if not ai_ok:
+        for lot in rest:
+            if lot.get("hint") and lot["id"] not in processed:
+                tg_send(fmt(lot, "🟡", f"Возможно → {lot['hint']}"))
+                sent += 1
     return sent
 
 
@@ -323,11 +347,17 @@ def db():
 def fetch_new(con, first_run):
     new = []
     for page in range(1, 4):
-        html_text = http_get(LIST_URL, params={"page": page} if page > 1 else None)
+        params = {"page": page} if page > 1 else None
+        html_text = http_get(LIST_URL, params=params)
         lots = parse_list(html_text)
+        if not lots and page == 1 and looks_like_login(html_text):
+            log.warning("получили страницу входа — перепрогреваем сессию")
+            warmup()
+            html_text = http_get(LIST_URL)
+            lots = parse_list(html_text)
         if not lots:
             if page == 1:
-                raise RuntimeError("тендеры не найдены (сайт изменился или не пускает)")
+                raise RuntimeError("тендеры не найдены (сайт не пускает)")
             break
         seen_ids = {r[0] for r in con.execute(
             f"SELECT id FROM seen WHERE id IN ({','.join('?' * len(lots))})",
@@ -344,6 +374,8 @@ def main():
         sys.exit("Заполните TELEGRAM_TOKEN и TELEGRAM_CHAT_IDS в переменных окружения")
     if not YANDEX_API_KEY or not YANDEX_FOLDER_ID:
         sys.exit("Заполните YANDEX_API_KEY и YANDEX_FOLDER_ID в переменных окружения")
+
+    warmup()  # ← вот этого не хватало
 
     con = db()
     first_run = con.execute("SELECT COUNT(*) FROM seen").fetchone()[0] == 0
@@ -366,6 +398,8 @@ def main():
         except Exception as ex:
             fails += 1
             log.error("ошибка цикла (%d подряд): %s", fails, ex)
+            if fails >= 2:
+                warmup()
             if fails == 5:
                 tg_send(f"⚠️ Бот 5 раз подряд не смог получить данные: {ex}")
         time.sleep(INTERVAL)
