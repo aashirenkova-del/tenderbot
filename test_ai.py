@@ -5,7 +5,12 @@
 import os
 import json
 import requests
+import urllib3
 from dotenv import load_dotenv
+
+# Отключаем SSL-проверку и предупреждения
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+requests.packages.urllib3.disable_warnings()
 
 load_dotenv()
 
@@ -43,7 +48,7 @@ data = {
 }
 
 try:
-    r = requests.post(URL, json=data, headers=headers, timeout=60)
+    r = requests.post(URL, json=data, headers=headers, timeout=60, verify=False)
     print(f"HTTP статус: {r.status_code}")
     if r.status_code == 200:
         result = r.json()
