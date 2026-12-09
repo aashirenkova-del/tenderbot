@@ -1,6 +1,6 @@
 """
-Бот для отслеживания тендеров goszakupki.by (AI Studio + словарь)
-Версия 11 — финальная: парсер + прогрев сессии + fallback ИИ
+Бот для отслеживания тендеров goszakupki.by (YandexGPT 5.1 Pro + словарь)
+Финальная версия — с правильным Responses API
 """
 import html
 import json
@@ -16,6 +16,7 @@ import requests
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from keywords import NOT_SUITABLE, STRONG, WEAK
+from openai import OpenAI
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 try:
@@ -31,8 +32,7 @@ YANDEX_API_KEY = os.environ.get("YANDEX_API_KEY", "").strip()
 YANDEX_FOLDER_ID = os.environ.get("YANDEX_FOLDER_ID", "").strip()
 BY_PROXY = os.environ.get("BY_PROXY", "").strip()
 INTERVAL = int(os.environ.get("CHECK_INTERVAL_MIN", "20")) * 60
-YANDEX_MODEL = os.environ.get("YANDEX_MODEL", "yandexgpt-5.1-lite")
-AI_STUDIO_URL = "https://api.ai.studio.yandex.ru/v1/chat/completions"
+YANDEX_MODEL = os.environ.get("YANDEX_MODEL", "yandexgpt-5.1/latest")
 
 BASE = "https://goszakupki.by"
 LIST_URL = BASE + "/tenders/posted"
@@ -50,6 +50,19 @@ session.headers.update({
 })
 if BY_PROXY:
     session.proxies = {"http": BY_PROXY, "https": BY_PROXY}
+
+# Создаём OpenAI-клиент для YandexGPT
+yandex_client = None
+if YANDEX_API_KEY and YANDEX_FOLDER_ID:
+    try:
+        yandex_client = OpenAI(
+            api_key=YANDEX_API_KEY,
+            base_url="https://ai.api.cloud.yandex.net/v1",
+            project=YANDEX_FOLDER_ID,
+        )
+        log.info("YandexGPT клиент инициализирован")
+    except Exception as ex:
+        log.warning("не удалось инициализировать YandexGPT: %s", ex)
 
 DEAD_STATUSES = ["заверш", "отмен", "несостояв", "определение победителя", "подписание договора"]
 LINK_RE = re.compile(r"/(?:marketing|single-source|request|auction|trade|tender|purchase)/view/(\d+)")
@@ -214,8 +227,8 @@ YANDEX_SYSTEM = """Ты помогаешь компании-поставщику
 
 def yandex_gpt_filter(lots):
     """Возвращает (подходящие_лоты, id_обработанных_ИИ, ai_ok)."""
-    if not YANDEX_API_KEY or not YANDEX_FOLDER_ID or not lots:
-        return [], set(), True
+    if not yandex_client or not lots:
+        return [], set(), False
 
     system = YANDEX_SYSTEM
     if NOT_SUITABLE:
@@ -232,28 +245,20 @@ def yandex_gpt_filter(lots):
             f'процедура: {l["procedure"][:60]} | сработало: {l.get("hint", "")[:100]}'
             for l in batch
         )
-        headers = {
-            "Authorization": f"Bearer {YANDEX_API_KEY}",
-            "Content-Type": "application/json",
-            "x-folder-id": YANDEX_FOLDER_ID,
-        }
-        data = {
-            "model": YANDEX_MODEL,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": f"Список лотов для проверки:\n{payload}"},
-            ],
-            "temperature": 0.1,
-            "max_tokens": 2000,
-        }
+
         try:
-            resp = requests.post(AI_STUDIO_URL, json=data, headers=headers, timeout=60)
-            resp.raise_for_status()
-            text = resp.json()["choices"][0]["message"]["content"]
+            response = yandex_client.responses.create(
+                model=f"gpt://{YANDEX_FOLDER_ID}/{YANDEX_MODEL}",
+                temperature=0.1,
+                instructions=system,
+                input=f"Список лотов для проверки:\n{payload}",
+                max_output_tokens=2000,
+            )
+            text = response.output_text
             text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
             parsed = json.loads(text)
         except Exception as ex:
-            log.warning("ошибка ИИ-проверки (AI Studio): %s", ex)
+            log.warning("ошибка ИИ-проверки (YandexGPT): %s", ex)
             ai_ok = False
             continue
 
@@ -329,7 +334,7 @@ def process(lots):
         tg_send(fmt(lot, icon, f"ИИ: {reason}"))
         sent += 1
 
-    # Fallback: если ИИ упал — не теряем слабые совпадения, шлём их сами
+    # Fallback: если ИИ упал — не теряем слабые совпадения
     if not ai_ok:
         for lot in rest:
             if lot.get("hint") and lot["id"] not in processed:
@@ -372,15 +377,17 @@ def fetch_new(con, first_run):
 def main():
     if not TG_TOKEN or not CHAT_IDS:
         sys.exit("Заполните TELEGRAM_TOKEN и TELEGRAM_CHAT_IDS в переменных окружения")
-    if not YANDEX_API_KEY or not YANDEX_FOLDER_ID:
-        sys.exit("Заполните YANDEX_API_KEY и YANDEX_FOLDER_ID в переменных окружения")
 
-    warmup()  # ← вот этого не хватало
+    warmup()
 
     con = db()
     first_run = con.execute("SELECT COUNT(*) FROM seen").fetchone()[0] == 0
     fails = 0
-    tg_send("✅ Бот запущен и следит за goszakupki.by (с ИИ AI Studio)")
+    
+    if yandex_client:
+        tg_send("✅ Бот запущен и следит за goszakupki.by (с ИИ YandexGPT 5.1 Pro)")
+    else:
+        tg_send("✅ Бот запущен и следит за goszakupki.by (без ИИ)")
 
     while True:
         try:
