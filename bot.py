@@ -1,5 +1,5 @@
 """
-Бот для отслеживания тендеров icetrade.by (версия с YandexGPT + диагностика)
+Бот для отслеживания тендеров icetrade.by (версия с YandexGPT + cloudscraper)
 """
 import html
 import json
@@ -11,16 +11,12 @@ import sys
 import time
 import urllib3
 
-import requests
+import cloudscraper
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from keywords import CUSTOMER_HINTS, NOT_SUITABLE, STRONG, WEAK
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-try:
-    requests.packages.urllib3.disable_warnings()
-except Exception:
-    pass
 
 load_dotenv()
 
@@ -39,14 +35,17 @@ DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen.db")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("tenderbot")
 
-session = requests.Session()
-session.headers.update({
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                  "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
-    "Accept-Language": "ru-RU,ru;q=0.9",
-})
+# Создаём scraper вместо обычной сессии
+scraper = cloudscraper.create_scraper(
+    browser={
+        "browser": "chrome",
+        "platform": "windows",
+        "mobile": False
+    }
+)
+
 if BY_PROXY:
-    session.proxies = {"http": BY_PROXY, "https": BY_PROXY}
+    scraper.proxies = {"http": BY_PROXY, "https": BY_PROXY}
 
 
 def list_params(page=1):
@@ -73,7 +72,7 @@ def http_get(url, params=None, tries=3):
     last = None
     for i in range(tries):
         try:
-            r = session.get(url, params=params, timeout=40, verify=False)
+            r = scraper.get(url, params=params, timeout=40)
             r.raise_for_status()
             return r.text
         except Exception as ex:
@@ -87,7 +86,6 @@ def parse_list(html_text):
     table = soup.find("table", id="auctions-list")
     out = []
     if not table:
-        # ДИАГНОСТИКА: отправляем в Telegram то, что вернул сайт
         diagnostic = (
             f"⚠️ ТАБЛИЦА НЕ НАЙДЕНА!\n\n"
             f"Размер HTML: {len(html_text)} символов\n\n"
@@ -360,7 +358,7 @@ def main():
     con = db()
     first_run = con.execute("SELECT COUNT(*) FROM seen").fetchone()[0] == 0
     fails = 0
-    tg_send("✅ Бот запущен и следит за icetrade.by (с ИИ YandexGPT)")
+    tg_send("✅ Бот запущен и следит за icetrade.by (с ИИ YandexGPT + cloudscraper)")
 
     while True:
         try:
