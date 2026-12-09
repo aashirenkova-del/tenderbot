@@ -1,6 +1,6 @@
 """
-Бот для отслеживания тендеров goszakupki.by (YandexGPT 5.1 Pro + словарь)
-Финальная версия — с правильным Responses API
+Бот для отслеживания тендеров goszakupki.by (YandexGPT 5.1 + словарь)
+Финальная версия — с режимом FORCE_TEST для end-to-end проверки
 """
 import html
 import json
@@ -33,6 +33,7 @@ YANDEX_FOLDER_ID = os.environ.get("YANDEX_FOLDER_ID", "").strip()
 BY_PROXY = os.environ.get("BY_PROXY", "").strip()
 INTERVAL = int(os.environ.get("CHECK_INTERVAL_MIN", "20")) * 60
 YANDEX_MODEL = os.environ.get("YANDEX_MODEL", "yandexgpt-5.1/latest")
+FORCE_TEST = os.environ.get("FORCE_TEST", "").strip() == "1"
 
 BASE = "https://goszakupki.by"
 LIST_URL = BASE + "/tenders/posted"
@@ -96,6 +97,7 @@ def looks_like_login(html_text):
 
 
 def parse_list(html_text):
+    """Парсер через BeautifulSoup — ищет все ссылки на тендеры."""
     soup = BeautifulSoup(html_text, "html.parser")
     out = []
     seen_ids = set()
@@ -170,6 +172,7 @@ def parse_list(html_text):
 
 
 def fetch_lot_text(lot):
+    """Дополнительный текст со страницы лота."""
     try:
         soup = BeautifulSoup(http_get(lot["url"], tries=2), "html.parser")
         for tag in soup(["script", "style"]):
@@ -303,6 +306,7 @@ def fmt(lot, icon, note):
 
 
 def process(lots):
+    """Прогоняет лоты через словарь + ИИ, возвращает количество отправленных."""
     sent = 0
     rest = []
     for lot in lots:
@@ -374,18 +378,51 @@ def fetch_new(con, first_run):
     return new
 
 
+def run_force_test():
+    """End-to-end тест: прогоняет текущие 20 лотов через весь конвейер."""
+    log.info("=== FORCE_TEST: начинаю end-to-end проверку ===")
+    tg_send("🧪 Запуск end-to-end теста...")
+
+    html_text = http_get(LIST_URL)
+    lots = parse_list(html_text)
+
+    if not lots:
+        tg_send("❌ FORCE_TEST: тендеры не найдены на сайте")
+        return
+
+    log.info("FORCE_TEST: получено %d лотов", len(lots))
+    tg_send(f"📊 Получено {len(lots)} лотов, прогоняю через словарь + ИИ...")
+
+    n = process(lots)
+
+    ai_status = "✅ ИИ работает" if yandex_client else "⚠️ ИИ не инициализирован"
+    tg_send(
+        f"🧪 <b>FORCE_TEST завершён</b>\n"
+        f"Проверено лотов: {len(lots)}\n"
+        f"Подходящих найдено: {n}\n"
+        f"Статус ИИ: {ai_status}\n"
+        f"Если n=0 — это нормально (среди случайных 20 лотов может не быть пищевых добавок)"
+    )
+    log.info("=== FORCE_TEST: завершено, отправлено %d ===", n)
+
+
 def main():
     if not TG_TOKEN or not CHAT_IDS:
         sys.exit("Заполните TELEGRAM_TOKEN и TELEGRAM_CHAT_IDS в переменных окружения")
 
     warmup()
 
+    # End-to-end тест, если включён FORCE_TEST=1
+    if FORCE_TEST:
+        run_force_test()
+        return
+
     con = db()
     first_run = con.execute("SELECT COUNT(*) FROM seen").fetchone()[0] == 0
     fails = 0
-    
+
     if yandex_client:
-        tg_send("✅ Бот запущен и следит за goszakupki.by (с ИИ YandexGPT 5.1 Pro)")
+        tg_send("✅ Бот запущен и следит за goszakupki.by (с ИИ YandexGPT 5.1)")
     else:
         tg_send("✅ Бот запущен и следит за goszakupki.by (без ИИ)")
 
