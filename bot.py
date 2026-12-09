@@ -1,7 +1,5 @@
 """
 Бот для отслеживания тендеров icetrade.by (версия с YandexGPT)
-Запуск:  python bot.py          - работать постоянно
-         python bot.py --test   - прогнать текущую страницу и прислать совпадения
 """
 import html
 import json
@@ -18,7 +16,6 @@ from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from keywords import CUSTOMER_HINTS, NOT_SUITABLE, STRONG, WEAK
 
-# Отключаем предупреждения SSL (нужно для SOCKS-прокси)
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 requests.packages.urllib3.disable_warnings()
 
@@ -39,7 +36,6 @@ DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen.db")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("tenderbot")
 
-# ---------- работа с сайтом ----------
 session = requests.Session()
 session.headers.update({
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -142,7 +138,6 @@ def fetch_lot_details(lot):
         return empty
 
 
-# ---------- подбор по словарю ----------
 def norm(s):
     return s.lower().replace("ё", "е")
 
@@ -170,7 +165,6 @@ def match(text):
     return None, []
 
 
-# ---------- ИИ-проверка через YandexGPT ----------
 YANDEX_SYSTEM = """Ты помогаешь компании-поставщику пищевых ингредиентов отбирать тендеры.
 Профиль компании (подходит всё из этого списка):
 - пищевые добавки, в том числе комплексные;
@@ -240,7 +234,6 @@ def yandex_gpt_filter(lots):
     return out
 
 
-# ---------- Telegram ----------
 def tg_send(text):
     for chat in CHAT_IDS:
         try:
@@ -260,17 +253,21 @@ def fmt(lot, icon, note):
     esc = html.escape
     title = lot["title"] if len(lot["title"]) < 400 else lot["title"][:400] + "…"
     d = lot.get("details", {})
-    return (f"{icon} <b>{esc(title)}</b>\n"
-            f"Заказчик: {esc(lot['customer'])}\n"
-            f"Сумма: {esc(lot['price'])} · предложения до {esc(lot['deadline'])}\n"
-            f"№ {esc(lot['number'])}\n"
-            + (f"Отрасль: {esc(d['industry'])}\n" if d.get("industry") else "")
-            + (f"Позиции: {esc('; '.join(d['positions'])[:500])}\n" if d "positions") else "")
-            + f"{esc(note)}\n"
-            f"{lot['url']}")
+    parts = [
+        f"{icon} <b>{esc(title)}</b>",
+        f"Заказчик: {esc(lot['customer'])}",
+        f"Сумма: {esc(lot['price'])} · предложения до {esc(lot['deadline'])}",
+        f"№ {esc(lot['number'])}",
+    ]
+    if d.get("industry"):
+        parts.append(f"Отрасль: {esc(d['industry'])}")
+    if d.get("positions"):
+        parts.append(f"Позиции: {esc('; '.join(d['positions'])[:500])}")
+    parts.append(esc(note))
+    parts.append(lot["url"])
+    return "\n".join(parts)
 
 
-# ---------- основной конвейер ----------
 def process(lots):
     sent = 0
     rest = []
@@ -333,9 +330,9 @@ def fetch_new(con, first_run):
 
 def main():
     if not TG_TOKEN or not CHAT_IDS:
-        sys.exit("Заполните TELEGRAM_TOKEN и TELEGRAM_CHAT_IDS в файле .env")
+        sys.exit("Заполните TELEGRAM_TOKEN и TELEGRAM_CHAT_IDS в переменных окружения")
     if not YANDEX_API_KEY or not YANDEX_FOLDER_ID:
-        sys.exit("Заполните YANDEX_API_KEY и YANDEX_FOLDER_ID в файле .env")
+        sys.exit("Заполните YANDEX_API_KEY и YANDEX_FOLDER_ID в переменных окружения")
 
     if "--test" in sys.argv:
         lots = parse_list(http_get(f"{BASE}/search/auctions", params=list_params(1)))
