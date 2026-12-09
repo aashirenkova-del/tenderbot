@@ -1,6 +1,6 @@
 """
 Бот для отслеживания тендеров goszakupki.by (AI Studio + словарь)
-Версия 8 — парсер markdown-формата
+Версия 9 — исправленный markdown-парсер
 """
 import html
 import json
@@ -69,7 +69,7 @@ def http_get(url, params=None, tries=3):
 def parse_list(html_text):
     """
     Парсер markdown-формата goszakupki.by.
-    Ищет блоки вида:
+    Ищет строки вида:
     | auc0003927769
     |Организация [название](ссылка)
     |Процедура
@@ -80,45 +80,84 @@ def parse_list(html_text):
     """
     out = []
     
-    # Регулярное выражение для поиска блоков тендеров
-    # Формат: | auc...\n|...[...](ссылка)\n|...\n|...\n|...\n|...|
-    pattern = r'\|\s*(auc\d+)\s*\n\|([^|]+)\[([^\]]+)\]\(([^)]+)\)\s*\n\|([^|]+)\n\|([^|]+)\n\|([^|]+)\n\|([^|]+)\|'
+    # Разбиваем HTML на строки
+    lines = html_text.split('\n')
     
-    matches = re.findall(pattern, html_text)
-    
-    for match in matches:
-        number = match[0].strip()
-        customer_raw = match[1].strip()
-        title = match[2].strip()
-        href = match[3].strip()
-        procedure = match[4].strip()
-        status = match[5].strip()
-        deadline = match[6].strip()
-        price = match[7].strip()
+    i = 0
+    while i < len(lines):
+        line = lines[i].strip()
         
-        # Извлекаем ID из ссылки
-        m = re.search(r'/view/(\d+)', href)
-        if not m:
-            continue
-        
-        tender_id = int(m.group(1))
-        
-        # Очищаем название организации от скобок и номеров
-        customer = re.sub(r'\[.*?\]', '', customer_raw).strip()
-        customer = re.sub(r'в\s+(ГИАС|ИС)\s*[«Тендеры\s:]*\d*', '', customer).strip()
-        
-        out.append({
-            "id": tender_id,
-            "title": title,
-            "url": BASE + href,
-            "customer": customer,
-            "number": number,
-            "procedure": procedure,
-            "status": status,
-            "deadline": deadline,
-            "price": price,
-            "dead": any(s in status.lower() for s in DEAD_STATUSES),
-        })
+        # Ищем строку с номером закупки
+        if line.startswith('| auc'):
+            # Извлекаем номер (только auc + цифры)
+            m = re.match(r'\|\s*(auc\d+)', line)
+            if not m:
+                i += 1
+                continue
+            
+            number = m.group(1)
+            
+            # Проверяем, что следующие строки содержат данные тендера
+            # Нужно минимум 6 строк после номера
+            if i + 6 >= len(lines):
+                break
+            
+            # Строка 2: Организация [название](ссылка)
+            org_line = lines[i + 1].strip()
+            if not org_line.startswith('|'):
+                i += 1
+                continue
+            
+            # Извлекаем ссылку и название
+            link_match = re.search(r'\[([^\]]+)\]\(([^)]+)\)', org_line)
+            if not link_match:
+                i += 1
+                continue
+            
+            title = link_match.group(1).strip()
+            href = link_match.group(2).strip()
+            
+            # Извлекаем ID из ссылки
+            id_match = re.search(r'/view/(\d+)', href)
+            if not id_match:
+                i += 1
+                continue
+            
+            tender_id = int(id_match.group(1))
+            
+            # Извлекаем организацию (текст до [)
+            org_text = org_line[1:].strip()  # убираем |
+            customer = org_text.split('[')[0].strip()
+            customer = re.sub(r'в\s+(ГИАС|ИС)\s*[«Тендеры\s:]*\d*', '', customer).strip()
+            
+            # Строка 3: Процедура
+            procedure = lines[i + 2].strip()[1:].strip() if lines[i + 2].strip().startswith('|') else ''
+            
+            # Строка 4: Статус
+            status = lines[i + 3].strip()[1:].strip() if lines[i + 3].strip().startswith('|') else ''
+            
+            # Строка 5: Дата
+            deadline = lines[i + 4].strip()[1:].strip() if lines[i + 4].strip().startswith('|') else ''
+            
+            # Строка 6: Цена
+            price = lines[i + 5].strip()[1:].strip() if lines[i + 5].strip().startswith('|') else ''
+            
+            out.append({
+                "id": tender_id,
+                "title": title,
+                "url": BASE + href,
+                "customer": customer,
+                "number": number,
+                "procedure": procedure,
+                "status": status,
+                "deadline": deadline,
+                "price": price,
+                "dead": any(s in status.lower() for s in DEAD_STATUSES),
+            })
+            
+            i += 7  # Переходим к следующему тендеру
+        else:
+            i += 1
     
     return out
 
