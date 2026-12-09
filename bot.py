@@ -16,7 +16,6 @@ from keywords import CUSTOMER_HINTS, NOT_SUITABLE, STRONG, WEAK
 
 load_dotenv()
 
-# ================= НАСТРОЙКИ =================
 TG_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
 CHAT_IDS = [c.strip() for c in os.environ.get("TELEGRAM_CHAT_IDS", "").split(",") if c.strip()]
 YANDEX_API_KEY = os.environ.get("YANDEX_API_KEY", "").strip()
@@ -31,7 +30,6 @@ DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen.db")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("tenderbot")
 
-# ---------- Работа с сайтом ----------
 session = requests.Session()
 session.headers.update({
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
@@ -127,7 +125,6 @@ def fetch_lot_details(lot):
         log.warning("не открылась страница лота %s: %s", lot["id"], ex)
         return empty
 
-# ---------- Подбор по словарю ----------
 def norm(s):
     return s.lower().replace("ё", "е")
 
@@ -152,7 +149,6 @@ def match(text):
             return level, found
     return None, []
 
-# ---------- ИИ-проверка через YandexGPT ----------
 def yandex_gpt_filter(lots):
     if not YANDEX_API_KEY or not YANDEX_FOLDER_ID or not lots:
         return []
@@ -188,160 +184,4 @@ def yandex_gpt_filter(lots):
             for l in batch
         )
         
-        url = "https://llm.api.cloud.yandex.net/llm/v1alpha/invoke"
-        headers = {
-            "Authorization": f"Api-Key {YANDEX_API_KEY}",
-            "Content-Type": "application/json"
-        }
-        data = {
-            "modelUri": f"gpt://{YANDEX_FOLDER_ID}/yandexgpt/latest",
-            "completionOptions": {"stream": False, "temperature": 0.1, "maxTokens": "2000"},
-            "messages": [
-                {"role": "system", "text": system_prompt},
-                {"role": "user", "text": f"Список лотов для проверки:\n{payload_text}"}
-            ]
-        }
-        try:
-            resp = requests.post(url, json=data, headers=headers, timeout=30)
-            resp.raise_for_status()
-            result = resp.json()
-            text = result["result"]["alternatives"][0]["message"]["text"]
-            
-            text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
-            data_json = json.loads(text)
-            
-            by_id = {l["id"]: l for l in batch}
-            for d in data_json:
-                lot = by_id.get(int(d.get("id", -1)))
-                if lot and d.get("verdict") in ("yes", "maybe"):
-                    out.append((lot, d["verdict"], d.get("reason", "")))
-        except Exception as ex:
-            log.warning("ошибка ИИ-проверки (YandexGPT): %s", ex)
-            continue
-    return out
-
-# ---------- Telegram ----------
-def tg_send(text):
-    for chat in CHAT_IDS:
-        try:
-            r = requests.post(
-                f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
-                json={"chat_id": chat, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True},
-                timeout=20
-            )
-            if not r.ok:
-                log.warning("telegram: %s %s", r.status_code, r.text[:200])
-        except Exception as ex:
-            log.warning("telegram error: %s", ex)
-
-def fmt(lot, icon, note):
-    esc = html.escape
-    title = lot["title"] if len(lot["title"]) < 400 else lot["title"][:400] + "…"
-    d = lot.get("details", {})
-    return (f"{icon} <b>{esc(title)}</b>\n"
-            f"Заказчик: {esc(lot['customer'])}\n"
-            f"Сумма: {esc(lot['price'])} · предложения до {esc(lot['deadline'])}\n"
-            f"№ {esc(lot['number'])}\n"
-            + (f"Отрасль: {esc(d['industry'])}\n" if d.get("industry") else "")
-            + (f"Позиции: {esc('; '.join(d['positions'])[:500])}\n" if d.get("positions") else "")
-            + f"{esc(note)}\n"
-            f"{lot['url']}")
-
-# ---------- Основной конвейер ----------
-def process(lots):
-    sent = 0
-    rest = []
-    for lot in lots:
-        d = fetch_lot_details(lot)
-        time.sleep(1)
-        lot["details"] = d
-        level, found = match(lot["title"])
-        src = "в названии"
-        if level != "strong":
-            lvl2, found2 = match(d["text"]) if d["text"] else (None, [])
-            if lvl2 == "strong" or (lvl2 and not level):
-                level, found, src = lvl2, found2, "на странице лота"
-        
-        hint = "; ".join(found)
-        if not level and INDUSTRY_RE.search(norm(d["industry"])):
-            hint = f"отрасль на сайте: {d['industry']}"
-            level = "weak"
-            
-        if level == "strong":
-            tg_send(fmt(lot, "🟢", f"Найдено {src} → " + hint))
-            sent += 1
-        elif level == "weak" and not YANDEX_API_KEY:
-            tg_send(fmt(lot, "🟡", f"Возможно, {src} → " + hint))
-            sent += 1
-        else:
-            lot["hint"] = hint if level else ""
-            rest.append(lot)
-            
-    for lot, verdict, reason in yandex_gpt_filter(rest):
-        icon = "🤖🟢" if verdict == "yes" else "🤖🟡"
-        tg_send(fmt(lot, icon, f"ИИ: {reason}"))
-        sent += 1
-    return sent
-
-def db():
-    con = sqlite3.connect(DB_PATH)
-    con.execute("CREATE TABLE IF NOT EXISTS seen (id INTEGER PRIMARY KEY)")
-    return con
-
-def fetch_new(con, first_run):
-    new = []
-    for page in range(1, 6):
-        lots = parse_list(http_get(f"{BASE}/search/auctions", params=list_params(page)))
-        if not lots:
-            if page == 1:
-                raise RuntimeError("таблица лотов не найдена (сайт изменился или не пускает)")
-            break
-        seen_ids = {r[0] for r in con.execute(
-            f"SELECT id FROM seen WHERE id IN ({','.join('?' * len(lots))})",
-            [l["id"] for l in lots])}
-        fresh = [l for l in lots if l["id"] not in seen_ids]
-        new += fresh
-        if len(fresh) < len(lots) or first_run:
-            break
-    return new
-
-def main():
-    if not TG_TOKEN or not CHAT_IDS:
-        sys.exit("Заполните TELEGRAM_TOKEN и TELEGRAM_CHAT_IDS в файле .env")
-    if not YANDEX_API_KEY or not YANDEX_FOLDER_ID:
-        sys.exit("Заполните YANDEX_API_KEY и YANDEX_FOLDER_ID в файле .env")
-        
-    if "--test" in sys.argv:
-        lots = parse_list(http_get(f"{BASE}/search/auctions", params=list_params(1)))
-        log.info("получено лотов: %d", len(lots))
-        n = process(lots)
-        tg_send(f"Тест завершён: из {len(lots)} последних лотов подошло {n}.")
-        return
-        
-    con = db()
-    first_run = con.execute("SELECT COUNT(*) FROM seen").fetchone()[0] == 0
-    fails = 0
-    tg_send("✅ Бот запущен и следит за icetrade.by (с ИИ YandexGPT)")
-    
-    while True:
-        try:
-            new = fetch_new(con, first_run)
-            if first_run:
-                log.info("первый запуск: запоминаю %d текущих лотов без отправки", len(new))
-            else:
-                log.info("новых лотов: %d", len(new))
-                n = process(new)
-                log.info("отправлено: %d", n)
-            con.executemany("INSERT OR IGNORE INTO seen VALUES (?)", [(l["id"],) for l in new])
-            con.commit()
-            first_run = False
-            fails = 0
-        except Exception as ex:
-            fails += 1
-            log.error("ошибка цикла (%d подряд): %s", fails, ex)
-            if fails == 5:
-                tg_send(f"⚠️ Бот 5 раз подряд не смог получить данные с icetrade.by: {ex}")
-        time.sleep(INTERVAL)
-
-if __name__ == "__main__":
-    main()
+        url = "https://llm.api
