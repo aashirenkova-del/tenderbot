@@ -17,7 +17,12 @@ from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from keywords import CUSTOMER_HINTS, NOT_SUITABLE, STRONG, WEAK
 
+# Отключаем SSL-предупреждения
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+try:
+    requests.packages.urllib3.disable_warnings()
+except Exception:
+    pass
 
 load_dotenv()
 
@@ -36,7 +41,7 @@ DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen.db")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("tenderbot")
 
-# Создаём scraper вместо обычной сессии
+# Создаём scraper с отключением SSL-проверки
 scraper = cloudscraper.create_scraper(
     browser={
         "browser": "chrome",
@@ -73,7 +78,7 @@ def http_get(url, params=None, tries=3):
     last = None
     for i in range(tries):
         try:
-            r = scraper.get(url, params=params, timeout=40)
+            r = scraper.get(url, params=params, timeout=40, verify=False)
             r.raise_for_status()
             return r.text
         except Exception as ex:
@@ -231,7 +236,7 @@ def yandex_gpt_filter(lots):
             ],
         }
         try:
-            resp = requests.post(url, json=data, headers=headers, timeout=30)
+            resp = requests.post(url, json=data, headers=headers, timeout=30, verify=False)
             resp.raise_for_status()
             result = resp.json()
             text = result["result"]["alternatives"][0]["message"]["text"]
