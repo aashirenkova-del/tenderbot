@@ -1,6 +1,7 @@
 """
 Бот для отслеживания тендеров goszakupki.by (YandexGPT 5.1 + словарь)
-Версия с retry при пустых страницах
+Версия с фильтром по отрасли и охватом 200 лотов (10 страниц)
+Исправлены проблемы с парсингом отрасли и преждевременным выходом
 """
 import html
 import json
@@ -77,6 +78,19 @@ if YANDEX_API_KEY and YANDEX_FOLDER_ID:
 DEAD_STATUSES = ["заверш", "отмен", "несостояв", "определение победителя", "подписание договора"]
 LINK_RE = re.compile(r"/(?:marketing|single-source|request|auction|trade|tender|purchase)/view/(\d+)")
 
+# Отрасли, которые явно НЕ подходят
+WRONG_INDUSTRIES = [
+    "медицин", "здравоохран", "фармацевт", "медицинск",
+    "строител", "ремонт", "архитектур",
+    "транспорт", "логистик", "перевозк",
+    "образован", "школ", "университет", "колледж",
+    "оборон", "военн", "полици", "мчс",
+    "культура", "спорт", "туризм",
+    "коммунальн", "жкх", "благоустройств",
+    "информационн", "программн", "компьютер",
+    "энергетик", "электро", "связь", "телеком",
+]
+
 
 def http_get(url, params=None, tries=3):
     last = None
@@ -104,6 +118,27 @@ def looks_like_login(html_text):
     return ("Вход" in html_text and "auc" not in html_text) or "/site/login" in html_text
 
 
+def parse_industry_from_row(tr):
+    """Извлекает отрасль из строки таблицы."""
+    cells = tr.find_all(["td", "th"])
+    for cell in cells:
+        text = cell.get_text(" ", strip=True)
+        if ">" in text and "/" in text:
+            return text
+    return ""
+
+
+def is_wrong_industry(industry):
+    """Проверяет, относится ли отрасль к явно неподходящим."""
+    if not industry:
+        return False  # Если отрасль не указана — не отбрасываем
+    industry_low = industry.lower()
+    for wrong in WRONG_INDUSTRIES:
+        if wrong in industry_low:
+            return True
+    return False
+
+
 def parse_list(html_text):
     soup = BeautifulSoup(html_text, "html.parser")
     out = []
@@ -123,7 +158,7 @@ def parse_list(html_text):
             continue
 
         tr = a.find_parent("tr")
-        number = customer = procedure = status = deadline = price = ""
+        number = customer = procedure = status = deadline = price = industry = ""
 
         if tr:
             tds = tr.find_all(["td", "th"])
@@ -142,6 +177,8 @@ def parse_list(html_text):
                     org = clone.get_text(" ", strip=True)
                     org = re.sub(r"в\s+(ГИАС|ИС)\s*[«Тендеры\s:]*\d+", "", org).strip()
                     customer = org[:200]
+
+                industry = parse_industry_from_row(tr)
 
                 other_cells = [td.get_text(" ", strip=True) for td in tds if td is not cell_with_link]
                 for txt in other_cells:
@@ -172,6 +209,7 @@ def parse_list(html_text):
             "status": status,
             "deadline": deadline,
             "price": price,
+            "industry": industry,
             "dead": any(s in status.lower() for s in DEAD_STATUSES),
         })
 
@@ -259,7 +297,7 @@ def yandex_gpt_filter(lots):
         batch = lots[i:i + 15]
         payload = "\n".join(
             f'{l["id"]} | {l["title"][:200]} | заказчик: {l["customer"][:80]} | '
-            f'процедура: {l["procedure"][:60]} | сработало: {l.get("hint", "")[:100]}'
+            f'процедура: {l["procedure"][:60]} | отрасль: {l.get("industry", "")[:80]} | сработало: {l.get("hint", "")[:100]}'
             for l in batch
         )
 
@@ -312,6 +350,7 @@ def fmt(lot, icon, note):
     title = lot["title"] if len(lot["title"]) < 400 else lot["title"][:400] + "…"
     return (f"{icon} <b>{esc(title)}</b>\n"
             f"Заказчик: {esc(lot['customer'])}\n"
+            f"Отрасль: {esc(lot.get('industry', 'не указана'))}\n"
             f"Процедура: {esc(lot['procedure'])} · {esc(lot['status'])}\n"
             f"Сумма: {esc(lot['price'])} · предложения до {esc(lot['deadline'])}\n"
             f"№ {esc(lot['number'])}\n"
@@ -367,7 +406,7 @@ def db():
 
 def fetch_all_pages():
     all_lots = []
-    for page in range(1, 6):
+    for page in range(1, 11):  # 10 страниц = 200 лотов
         params = {"page": page} if page > 1 else None
         html_text = http_get(LIST_URL, params=params)
         lots = parse_list(html_text)
@@ -380,7 +419,7 @@ def fetch_all_pages():
 
 def fetch_new(con, first_run):
     new = []
-    for page in range(1, 6):
+    for page in range(1, 11):  # 10 страниц = 200 лотов
         params = {"page": page} if page > 1 else None
         html_text = http_get(LIST_URL, params=params)
         lots = parse_list(html_text)
@@ -393,13 +432,21 @@ def fetch_new(con, first_run):
             if page == 1:
                 raise RuntimeError("тендеры не найдены (сайт не пускает)")
             break
+        
+        # Проверяем, есть ли новые лоты (до отраслевого фильтра)
         seen_ids = {r[0] for r in con.execute(
             f"SELECT id FROM seen WHERE id IN ({','.join('?' * len(lots))})",
             [l["id"] for l in lots])}
-        fresh = [l for l in lots if l["id"] not in seen_ids]
-        new += fresh
-        if len(fresh) < len(lots):
-            break
+        fresh_ids = [l["id"] for l in lots if l["id"] not in seen_ids]
+        
+        if not fresh_ids:
+            break  # Все лоты на странице уже в базе — выходим
+        
+        # Фильтр по отрасли: отбрасываем явно неподходящие
+        for lot in lots:
+            if lot["id"] not in seen_ids and not is_wrong_industry(lot.get("industry", "")):
+                new.append(lot)
+    
     return new
 
 
@@ -456,8 +503,8 @@ def send_heartbeat():
 
 
 def run_check_all():
-    log.info("=== CHECK_ALL: прогоняю все 100 текущих лотов ===")
-    tg_send("🔍 <b>CHECK_ALL</b>: прогоняю все 100 текущих лотов через словарь + ИИ...")
+    log.info("=== CHECK_ALL: прогоняю все текущие лоты ===")
+    tg_send("🔍 <b>CHECK_ALL</b>: прогоняю все текущие лоты через словарь + ИИ...")
 
     lots = fetch_all_pages()
     if not lots:
@@ -476,7 +523,7 @@ def run_check_all():
         f"🔍 <b>CHECK_ALL завершён</b>\n"
         f"Проверено: {len(lots)} лотов\n"
         f"Подходящих найдено: {n}\n"
-        f"{'Если n=0 — среди текущих 100 нет тендеров под ваш профиль' if n == 0 else 'Смотрите сообщения выше 👆'}"
+        f"{'Если n=0 — среди текущих лотов нет тендеров под ваш профиль' if n == 0 else 'Смотрите сообщения выше 👆'}"
     )
     log.info("=== CHECK_ALL: завершено ===")
 
@@ -514,9 +561,9 @@ def main():
     fails = 0
 
     if yandex_client:
-        tg_send("✅ Бот запущен и следит за goszakupki.by (с ИИ YandexGPT 5.1)")
+        tg_send("✅ Бот запущен и следит за goszakupki.by (с ИИ YandexGPT 5.1, охват 200 лотов)")
     else:
-        tg_send("✅ Бот запущен и следит за goszakupki.by (без ИИ)")
+        tg_send("✅ Бот запущен и следит за goszakupki.by (без ИИ, охват 200 лотов)")
 
     last_heartbeat_day = None
 
@@ -547,29 +594,23 @@ def main():
             if fails == 5:
                 tg_send(f"⚠️ Бот 5 раз подряд не смог получить данные: {ex}")
 
-        # ===== НОВОЕ: если парсер вернул 0 лотов (и это не первый запуск) — делаем retry =====
         if not first_run:
             try:
-                # Проверяем, реально ли на сайте есть лоты
                 test_html = http_get(LIST_URL)
                 test_lots = parse_list(test_html)
                 if not test_lots:
-                    # Сайт реально вернул пустую страницу — считаем как проблему
                     stats_zero_pages += 1
                     log.warning("сайт вернул 0 лотов (пустая страница #%d)", stats_zero_pages)
-                    # Пробуем один раз: warmup + повтор
                     warmup()
                     retry_html = http_get(LIST_URL)
                     retry_lots = parse_list(retry_html)
                     if retry_lots:
                         log.info("повторный запрос после warmup дал %d лотов", len(retry_lots))
-                        stats_zero_pages = 0  # повтор помог
+                        stats_zero_pages = 0
                 else:
-                    # На сайте есть лоты, просто все уже знакомые — это нормально
-                    stats_zero_pages = 0  # сбрасываем, сайт работает
+                    stats_zero_pages = 0
             except Exception as ex:
                 log.warning("проверка пустых страниц не удалась: %s", ex)
-        # ===== КОНЕЦ НОВОГО БЛОКА =====
 
         hour, minute = get_minsk_now()
         today_key = time.strftime("%Y-%m-%d", time.gmtime(time.time() + HEARTBEAT_TZ_OFFSET * 3600))
