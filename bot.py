@@ -1,7 +1,6 @@
 """
 Бот для отслеживания тендеров goszakupki.by (YandexGPT 5.1 + словарь)
-Версия с фильтром по отрасли и охватом 200 лотов (10 страниц)
-Исправлены проблемы с парсингом отрасли и преждевременным выходом
+Версия с фильтром по отрасли, охватом 200 лотов и счётчиком максимума в heartbeat
 """
 import html
 import json
@@ -50,6 +49,7 @@ stats_new = 0
 stats_matched = 0
 stats_errors = 0
 stats_zero_pages = 0
+stats_max_new_per_check = 0  # максимум новых лотов за одну проверку
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("tenderbot")
@@ -131,7 +131,7 @@ def parse_industry_from_row(tr):
 def is_wrong_industry(industry):
     """Проверяет, относится ли отрасль к явно неподходящим."""
     if not industry:
-        return False  # Если отрасль не указана — не отбрасываем
+        return False
     industry_low = industry.lower()
     for wrong in WRONG_INDUSTRIES:
         if wrong in industry_low:
@@ -281,6 +281,7 @@ YANDEX_SYSTEM = """Ты помогаешь компании-поставщику
 [{"id": 123, "verdict": "yes|maybe|no", "reason": "очень коротко, до 12 слов"}]
 Для verdict "no" reason можно не писать."""
 
+
 def yandex_gpt_filter(lots):
     if not yandex_client or not lots:
         return [], set(), False
@@ -406,7 +407,7 @@ def db():
 
 def fetch_all_pages():
     all_lots = []
-    for page in range(1, 11):  # 10 страниц = 200 лотов
+    for page in range(1, 11):
         params = {"page": page} if page > 1 else None
         html_text = http_get(LIST_URL, params=params)
         lots = parse_list(html_text)
@@ -419,7 +420,7 @@ def fetch_all_pages():
 
 def fetch_new(con, first_run):
     new = []
-    for page in range(1, 11):  # 10 страниц = 200 лотов
+    for page in range(1, 11):
         params = {"page": page} if page > 1 else None
         html_text = http_get(LIST_URL, params=params)
         lots = parse_list(html_text)
@@ -432,21 +433,19 @@ def fetch_new(con, first_run):
             if page == 1:
                 raise RuntimeError("тендеры не найдены (сайт не пускает)")
             break
-        
-        # Проверяем, есть ли новые лоты (до отраслевого фильтра)
+
         seen_ids = {r[0] for r in con.execute(
             f"SELECT id FROM seen WHERE id IN ({','.join('?' * len(lots))})",
             [l["id"] for l in lots])}
         fresh_ids = [l["id"] for l in lots if l["id"] not in seen_ids]
-        
+
         if not fresh_ids:
-            break  # Все лоты на странице уже в базе — выходим
-        
-        # Фильтр по отрасли: отбрасываем явно неподходящие
+            break
+
         for lot in lots:
             if lot["id"] not in seen_ids and not is_wrong_industry(lot.get("industry", "")):
                 new.append(lot)
-    
+
     return new
 
 
@@ -458,7 +457,7 @@ def get_minsk_now():
 
 
 def send_heartbeat():
-    global stats_checks, stats_new, stats_matched, stats_errors, stats_zero_pages
+    global stats_checks, stats_new, stats_matched, stats_errors, stats_zero_pages, stats_max_new_per_check
 
     ai_status = "✅ Работает" if yandex_client else "⚠️ Отключён"
     now_str = time.strftime("%d.%m.%Y %H:%M", time.localtime())
@@ -482,6 +481,7 @@ def send_heartbeat():
         f"{health} <b>Статус бота</b> ({now_str})\n"
         f"🔄 Проверок за сутки: {stats_checks} (норма ~72)\n"
         f"🆕 Новых лотов: {stats_new}\n"
+        f"📈 Максимум новых за одну проверку: {stats_max_new_per_check}\n"
         f"🎯 Подходящих: {stats_matched}\n"
         f"❌ Ошибок: {stats_errors}\n"
         f"⚠️ Пустых страниц: {stats_zero_pages}\n"
@@ -498,6 +498,7 @@ def send_heartbeat():
     stats_matched = 0
     stats_errors = 0
     stats_zero_pages = 0
+    stats_max_new_per_check = 0
 
     log.info("heartbeat отправлен")
 
@@ -541,7 +542,7 @@ def run_force_test():
 
 
 def main():
-    global stats_checks, stats_new, stats_matched, stats_errors, stats_zero_pages
+    global stats_checks, stats_new, stats_matched, stats_errors, stats_zero_pages, stats_max_new_per_check
 
     if not TG_TOKEN or not CHAT_IDS:
         sys.exit("Заполните TELEGRAM_TOKEN и TELEGRAM_CHAT_IDS в переменных окружения")
@@ -571,6 +572,10 @@ def main():
         try:
             new = fetch_new(con, first_run)
             stats_checks += 1
+
+            # Обновляем максимум новых за одну проверку
+            if len(new) > stats_max_new_per_check:
+                stats_max_new_per_check = len(new)
 
             if first_run:
                 log.info("первый запуск: запоминаю %d текущих лотов без отправки", len(new))
