@@ -1,6 +1,6 @@
 """
 Бот для отслеживания тендеров goszakupki.by (YandexGPT 5.1 + словарь)
-Версия с heartbeat — ежесуточный отчёт о статусе
+Версия с умным heartbeat — отчёт каждый день в 12:00 по Минску
 """
 import html
 import json
@@ -41,12 +41,17 @@ LIST_URL = BASE + "/tenders/posted"
 DATA_DIR = os.environ.get("DATA_DIR", os.path.dirname(os.path.abspath(__file__)))
 DB_PATH = os.path.join(DATA_DIR, "seen.db")
 
-# Heartbeat настройки
-HEARTBEAT_INTERVAL = 24 * 60 * 60  # 24 часа
-LAST_HEARTBEAT = time.time()
-stats_checked = 0
-stats_new = 0
-stats_matched = 0
+# Heartbeat: отчёт каждый день в 12:00 по Минску (UTC+3)
+HEARTBEAT_HOUR = 12
+HEARTBEAT_MINUTE = 0
+HEARTBEAT_TZ_OFFSET = 3  # Минск = UTC+3
+
+# Счётчики за сутки
+stats_checks = 0       # сколько раз бот проверил сайт
+stats_new = 0          # сколько новых лотов увидел
+stats_matched = 0      # сколько прислал в Telegram
+stats_errors = 0       # сколько раз упал парсер/ИИ
+stats_zero_pages = 0   # сколько раз сайт вернул 0 лотов (подозрительно)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("tenderbot")
@@ -392,34 +397,59 @@ def fetch_new(con, first_run):
     return new
 
 
+def get_minsk_now():
+    """Возвращает текущее время по Минску (UTC+3) как (hour, minute)."""
+    utc_ts = time.time()
+    minsk_ts = utc_ts + HEARTBEAT_TZ_OFFSET * 3600
+    t = time.gmtime(minsk_ts)
+    return t.tm_hour, t.tm_min
+
+
 def send_heartbeat():
-    """Отправляет ежесуточный отчёт о статусе бота."""
-    global LAST_HEARTBEAT, stats_checked, stats_new, stats_matched
-    
-    now = time.time()
-    next_check = now + INTERVAL
-    next_check_str = time.strftime("%d.%m.%Y %H:%M", time.localtime(next_check))
-    
+    """Ежесуточный отчёт в 12:00 по Минску."""
+    global stats_checks, stats_new, stats_matched, stats_errors, stats_zero_pages
+
     ai_status = "✅ Работает" if yandex_client else "⚠️ Отключён"
-    
+    now_str = time.strftime("%d.%m.%Y %H:%M", time.localtime())
+
+    # Оцениваем здоровье
+    health = "🟢"
+    health_notes = []
+    if stats_checks == 0:
+        health = "🔴"
+        health_notes.append("бот не сделал ни одной проверки за сутки")
+    elif stats_checks < 50:
+        health = "🟡"
+        health_notes.append(f"мало проверок ({stats_checks} вместо ~72)")
+    if stats_errors > 5:
+        health = "🟡"
+        health_notes.append(f"много ошибок ({stats_errors})")
+    if stats_zero_pages > 3:
+        health = "🟡"
+        health_notes.append(f"сайт {stats_zero_pages} раз вернул 0 лотов — возможно, вёрстка изменилась")
+
     msg = (
-        f"🟢 <b>Статус бота</b>\n"
-        f"📊 Проверено лотов: {stats_checked}\n"
-        f"🆕 Новых: {stats_new}\n"
+        f"{health} <b>Статус бота</b> ({now_str})\n"
+        f"🔄 Проверок за сутки: {stats_checks} (норма ~72)\n"
+        f"🆕 Новых лотов: {stats_new}\n"
         f"🎯 Подходящих: {stats_matched}\n"
+        f"❌ Ошибок: {stats_errors}\n"
+        f"⚠️ Пустых страниц: {stats_zero_pages}\n"
         f"🤖 ИИ: {ai_status}\n"
-        f"⏰ Следующая проверка: {next_check_str}\n"
-        f"\n<i>Если это сообщение не приходит — бот сломался</i>"
     )
-    
+    if health_notes:
+        msg += "\n<i>⚠️ " + "; ".join(health_notes) + "</i>\n"
+    msg += "\n<i>Если это сообщение не приходит — бот сломался</i>"
+
     tg_send(msg)
-    
+
     # Сбрасываем счётчики
-    LAST_HEARTBEAT = now
-    stats_checked = 0
+    stats_checks = 0
     stats_new = 0
     stats_matched = 0
-    
+    stats_errors = 0
+    stats_zero_pages = 0
+
     log.info("heartbeat отправлен")
 
 
@@ -462,8 +492,8 @@ def run_force_test():
 
 
 def main():
-    global stats_checked, stats_new, stats_matched
-    
+    global stats_checks, stats_new, stats_matched, stats_errors, stats_zero_pages
+
     if not TG_TOKEN or not CHAT_IDS:
         sys.exit("Заполните TELEGRAM_TOKEN и TELEGRAM_CHAT_IDS в переменных окружения")
 
@@ -486,38 +516,51 @@ def main():
     else:
         tg_send("✅ Бот запущен и следит за goszakupki.by (без ИИ)")
 
+    last_heartbeat_day = None  # чтобы не слать дважды в один день
+
     while True:
         try:
             new = fetch_new(con, first_run)
+            stats_checks += 1  # одна проверка = один проход цикла
+
             if first_run:
                 log.info("первый запуск: запоминаю %d текущих лотов без отправки", len(new))
-                stats_checked += len(new)
             else:
                 log.info("новых лотов: %d", len(new))
-                stats_checked += len(new)
                 stats_new += len(new)
                 n = process(new)
                 stats_matched += n
                 log.info("отправлено: %d", n)
+
+            if not new:
+                # Если парсер вернул 0 лотов — возможно, вёрстка изменилась
+                stats_zero_pages += 1
+
             con.executemany("INSERT OR IGNORE INTO seen VALUES (?)", [(l["id"],) for l in new])
             con.commit()
             first_run = False
             fails = 0
         except Exception as ex:
             fails += 1
+            stats_errors += 1
             log.error("ошибка цикла (%d подряд): %s", fails, ex)
             if fails >= 2:
                 warmup()
             if fails == 5:
                 tg_send(f"⚠️ Бот 5 раз подряд не смог получить данные: {ex}")
-        
-        # Проверяем heartbeat
-        if time.time() - LAST_HEARTBEAT >= HEARTBEAT_INTERVAL:
+
+        # Проверяем, не пора ли слать heartbeat (12:00 по Минску, раз в день)
+        hour, minute = get_minsk_now()
+        today = (hour, minute >= HEARTBEAT_MINUTE)  # грубая проверка: после 12:00
+        today_key = time.strftime("%Y-%m-%d", time.gmtime(time.time() + HEARTBEAT_TZ_OFFSET * 3600))
+
+        if today_key != last_heartbeat_day and hour >= HEARTBEAT_HOUR:
             try:
                 send_heartbeat()
+                last_heartbeat_day = today_key
             except Exception as ex:
                 log.warning("не удалось отправить heartbeat: %s", ex)
-        
+
         time.sleep(INTERVAL)
 
 
