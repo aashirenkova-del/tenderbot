@@ -1,6 +1,6 @@
 """
 Бот для отслеживания тендеров goszakupki.by (YandexGPT 5.1 + словарь)
-Версия с умным heartbeat — отчёт каждый день в 12:00 по Минску
+Версия с retry при пустых страницах
 """
 import html
 import json
@@ -40,17 +40,15 @@ BASE = "https://goszakupki.by"
 LIST_URL = BASE + "/tenders/posted"
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen.db")
 
-# Heartbeat: отчёт каждый день в 12:00 по Минску (UTC+3)
 HEARTBEAT_HOUR = 12
 HEARTBEAT_MINUTE = 0
-HEARTBEAT_TZ_OFFSET = 3  # Минск = UTC+3
+HEARTBEAT_TZ_OFFSET = 3
 
-# Счётчики за сутки
-stats_checks = 0       # сколько раз бот проверил сайт
-stats_new = 0          # сколько новых лотов увидел
-stats_matched = 0      # сколько прислал в Telegram
-stats_errors = 0       # сколько раз упал парсер/ИИ
-stats_zero_pages = 0   # сколько раз сайт вернул 0 лотов (подозрительно)
+stats_checks = 0
+stats_new = 0
+stats_matched = 0
+stats_errors = 0
+stats_zero_pages = 0
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("tenderbot")
@@ -397,7 +395,6 @@ def fetch_new(con, first_run):
 
 
 def get_minsk_now():
-    """Возвращает текущее время по Минску (UTC+3) как (hour, minute)."""
     utc_ts = time.time()
     minsk_ts = utc_ts + HEARTBEAT_TZ_OFFSET * 3600
     t = time.gmtime(minsk_ts)
@@ -405,13 +402,11 @@ def get_minsk_now():
 
 
 def send_heartbeat():
-    """Ежесуточный отчёт в 12:00 по Минску."""
     global stats_checks, stats_new, stats_matched, stats_errors, stats_zero_pages
 
     ai_status = "✅ Работает" if yandex_client else "⚠️ Отключён"
     now_str = time.strftime("%d.%m.%Y %H:%M", time.localtime())
 
-    # Оцениваем здоровье
     health = "🟢"
     health_notes = []
     if stats_checks == 0:
@@ -442,7 +437,6 @@ def send_heartbeat():
 
     tg_send(msg)
 
-    # Сбрасываем счётчики
     stats_checks = 0
     stats_new = 0
     stats_matched = 0
@@ -515,12 +509,12 @@ def main():
     else:
         tg_send("✅ Бот запущен и следит за goszakupki.by (без ИИ)")
 
-    last_heartbeat_day = None  # чтобы не слать дважды в один день
+    last_heartbeat_day = None
 
     while True:
         try:
             new = fetch_new(con, first_run)
-            stats_checks += 1  # одна проверка = один проход цикла
+            stats_checks += 1
 
             if first_run:
                 log.info("первый запуск: запоминаю %d текущих лотов без отправки", len(new))
@@ -530,10 +524,6 @@ def main():
                 n = process(new)
                 stats_matched += n
                 log.info("отправлено: %d", n)
-
-            if not new:
-                # Если парсер вернул 0 лотов — возможно, вёрстка изменилась
-                stats_zero_pages += 1
 
             con.executemany("INSERT OR IGNORE INTO seen VALUES (?)", [(l["id"],) for l in new])
             con.commit()
@@ -548,9 +538,31 @@ def main():
             if fails == 5:
                 tg_send(f"⚠️ Бот 5 раз подряд не смог получить данные: {ex}")
 
-        # Проверяем, не пора ли слать heartbeat (12:00 по Минску, раз в день)
+        # ===== НОВОЕ: если парсер вернул 0 лотов (и это не первый запуск) — делаем retry =====
+        if not first_run:
+            try:
+                # Проверяем, реально ли на сайте есть лоты
+                test_html = http_get(LIST_URL)
+                test_lots = parse_list(test_html)
+                if not test_lots:
+                    # Сайт реально вернул пустую страницу — считаем как проблему
+                    stats_zero_pages += 1
+                    log.warning("сайт вернул 0 лотов (пустая страница #%d)", stats_zero_pages)
+                    # Пробуем один раз: warmup + повтор
+                    warmup()
+                    retry_html = http_get(LIST_URL)
+                    retry_lots = parse_list(retry_html)
+                    if retry_lots:
+                        log.info("повторный запрос после warmup дал %d лотов", len(retry_lots))
+                        stats_zero_pages = 0  # повтор помог
+                else:
+                    # На сайте есть лоты, просто все уже знакомые — это нормально
+                    stats_zero_pages = 0  # сбрасываем, сайт работает
+            except Exception as ex:
+                log.warning("проверка пустых страниц не удалась: %s", ex)
+        # ===== КОНЕЦ НОВОГО БЛОКА =====
+
         hour, minute = get_minsk_now()
-        today = (hour, minute >= HEARTBEAT_MINUTE)  # грубая проверка: после 12:00
         today_key = time.strftime("%Y-%m-%d", time.gmtime(time.time() + HEARTBEAT_TZ_OFFSET * 3600))
 
         if today_key != last_heartbeat_day and hour >= HEARTBEAT_HOUR:
