@@ -38,8 +38,7 @@ CHECK_ALL = os.environ.get("CHECK_ALL", "").strip() == "1"
 
 BASE = "https://goszakupki.by"
 LIST_URL = BASE + "/tenders/posted"
-DATA_DIR = os.environ.get("DATA_DIR", os.path.dirname(os.path.abspath(__file__)))
-DB_PATH = os.path.join(DATA_DIR, "seen.db")
+DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen.db")
 
 # Heartbeat: отчёт каждый день в 12:00 по Минску (UTC+3)
 HEARTBEAT_HOUR = 12
