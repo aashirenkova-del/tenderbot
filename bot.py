@@ -1,6 +1,6 @@
 """
 Бот для отслеживания тендеров goszakupki.by (YandexGPT 5.1 + словарь)
-Финальная версия — охват 100 лотов (5 страниц)
+Версия с heartbeat — ежесуточный отчёт о статусе
 """
 import html
 import json
@@ -34,11 +34,19 @@ BY_PROXY = os.environ.get("BY_PROXY", "").strip()
 INTERVAL = int(os.environ.get("CHECK_INTERVAL_MIN", "20")) * 60
 YANDEX_MODEL = os.environ.get("YANDEX_MODEL", "yandexgpt-5.1/latest")
 FORCE_TEST = os.environ.get("FORCE_TEST", "").strip() == "1"
+CHECK_ALL = os.environ.get("CHECK_ALL", "").strip() == "1"
 
 BASE = "https://goszakupki.by"
 LIST_URL = BASE + "/tenders/posted"
 DATA_DIR = os.environ.get("DATA_DIR", os.path.dirname(os.path.abspath(__file__)))
 DB_PATH = os.path.join(DATA_DIR, "seen.db")
+
+# Heartbeat настройки
+HEARTBEAT_INTERVAL = 24 * 60 * 60  # 24 часа
+LAST_HEARTBEAT = time.time()
+stats_checked = 0
+stats_new = 0
+stats_matched = 0
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("tenderbot")
@@ -52,7 +60,6 @@ session.headers.update({
 if BY_PROXY:
     session.proxies = {"http": BY_PROXY, "https": BY_PROXY}
 
-# Создаём OpenAI-клиент для YandexGPT
 yandex_client = None
 if YANDEX_API_KEY and YANDEX_FOLDER_ID:
     try:
@@ -83,7 +90,6 @@ def http_get(url, params=None, tries=3):
 
 
 def warmup():
-    """Получаем куки на главной, иначе /tenders/posted редиректит на страницу входа."""
     try:
         session.get(BASE + "/", timeout=30, verify=False)
         time.sleep(2)
@@ -97,7 +103,6 @@ def looks_like_login(html_text):
 
 
 def parse_list(html_text):
-    """Парсер через BeautifulSoup — ищет все ссылки на тендеры."""
     soup = BeautifulSoup(html_text, "html.parser")
     out = []
     seen_ids = set()
@@ -172,7 +177,6 @@ def parse_list(html_text):
 
 
 def fetch_lot_text(lot):
-    """Дополнительный текст со страницы лота."""
     try:
         soup = BeautifulSoup(http_get(lot["url"], tries=2), "html.parser")
         for tag in soup(["script", "style"]):
@@ -229,7 +233,6 @@ YANDEX_SYSTEM = """Ты помогаешь компании-поставщику
 
 
 def yandex_gpt_filter(lots):
-    """Возвращает (подходящие_лоты, id_обработанных_ИИ, ai_ok)."""
     if not yandex_client or not lots:
         return [], set(), False
 
@@ -306,7 +309,6 @@ def fmt(lot, icon, note):
 
 
 def process(lots):
-    """Прогоняет лоты через словарь + ИИ, возвращает количество отправленных."""
     sent = 0
     rest = []
     for lot in lots:
@@ -338,7 +340,6 @@ def process(lots):
         tg_send(fmt(lot, icon, f"ИИ: {reason}"))
         sent += 1
 
-    # Fallback: если ИИ упал — не теряем слабые совпадения
     if not ai_ok:
         for lot in rest:
             if lot.get("hint") and lot["id"] not in processed:
@@ -351,6 +352,19 @@ def db():
     con = sqlite3.connect(DB_PATH)
     con.execute("CREATE TABLE IF NOT EXISTS seen (id INTEGER PRIMARY KEY)")
     return con
+
+
+def fetch_all_pages():
+    all_lots = []
+    for page in range(1, 6):
+        params = {"page": page} if page > 1 else None
+        html_text = http_get(LIST_URL, params=params)
+        lots = parse_list(html_text)
+        if not lots:
+            break
+        all_lots += lots
+        log.info("страница %d: %d лотов", page, len(lots))
+    return all_lots
 
 
 def fetch_new(con, first_run):
@@ -378,41 +392,87 @@ def fetch_new(con, first_run):
     return new
 
 
-def run_force_test():
-    """End-to-end тест: прогоняет текущие лоты через весь конвейер."""
-    log.info("=== FORCE_TEST: начинаю end-to-end проверку ===")
-    tg_send("🧪 Запуск end-to-end теста...")
+def send_heartbeat():
+    """Отправляет ежесуточный отчёт о статусе бота."""
+    global LAST_HEARTBEAT, stats_checked, stats_new, stats_matched
+    
+    now = time.time()
+    next_check = now + INTERVAL
+    next_check_str = time.strftime("%d.%m.%Y %H:%M", time.localtime(next_check))
+    
+    ai_status = "✅ Работает" if yandex_client else "⚠️ Отключён"
+    
+    msg = (
+        f"🟢 <b>Статус бота</b>\n"
+        f"📊 Проверено лотов: {stats_checked}\n"
+        f"🆕 Новых: {stats_new}\n"
+        f"🎯 Подходящих: {stats_matched}\n"
+        f"🤖 ИИ: {ai_status}\n"
+        f"⏰ Следующая проверка: {next_check_str}\n"
+        f"\n<i>Если это сообщение не приходит — бот сломался</i>"
+    )
+    
+    tg_send(msg)
+    
+    # Сбрасываем счётчики
+    LAST_HEARTBEAT = now
+    stats_checked = 0
+    stats_new = 0
+    stats_matched = 0
+    
+    log.info("heartbeat отправлен")
 
-    html_text = http_get(LIST_URL)
-    lots = parse_list(html_text)
 
+def run_check_all():
+    log.info("=== CHECK_ALL: прогоняю все 100 текущих лотов ===")
+    tg_send("🔍 <b>CHECK_ALL</b>: прогоняю все 100 текущих лотов через словарь + ИИ...")
+
+    lots = fetch_all_pages()
     if not lots:
-        tg_send("❌ FORCE_TEST: тендеры не найдены на сайте")
+        tg_send("❌ CHECK_ALL: тендеры не найдены")
         return
 
-    log.info("FORCE_TEST: получено %d лотов", len(lots))
-    tg_send(f"📊 Получено {len(lots)} лотов, прогоняю через словарь + ИИ...")
+    log.info("CHECK_ALL: всего %d лотов", len(lots))
+
+    con = db()
+    con.executemany("INSERT OR IGNORE INTO seen VALUES (?)", [(l["id"],) for l in lots])
+    con.commit()
 
     n = process(lots)
 
-    ai_status = "✅ ИИ работает" if yandex_client else "⚠️ ИИ не инициализирован"
     tg_send(
-        f"🧪 <b>FORCE_TEST завершён</b>\n"
-        f"Проверено лотов: {len(lots)}\n"
+        f"🔍 <b>CHECK_ALL завершён</b>\n"
+        f"Проверено: {len(lots)} лотов\n"
         f"Подходящих найдено: {n}\n"
-        f"Статус ИИ: {ai_status}\n"
-        f"Если n=0 — это нормально (среди случайных лотов может не быть пищевых добавок)"
+        f"{'Если n=0 — среди текущих 100 нет тендеров под ваш профиль' if n == 0 else 'Смотрите сообщения выше 👆'}"
     )
-    log.info("=== FORCE_TEST: завершено, отправлено %d ===", n)
+    log.info("=== CHECK_ALL: завершено ===")
+
+
+def run_force_test():
+    log.info("=== FORCE_TEST ===")
+    tg_send("🧪 Запуск end-to-end теста...")
+    html_text = http_get(LIST_URL)
+    lots = parse_list(html_text)
+    if not lots:
+        tg_send("❌ FORCE_TEST: тендеры не найдены")
+        return
+    n = process(lots)
+    tg_send(f"🧪 FORCE_TEST: проверено {len(lots)}, подошло {n}")
 
 
 def main():
+    global stats_checked, stats_new, stats_matched
+    
     if not TG_TOKEN or not CHAT_IDS:
         sys.exit("Заполните TELEGRAM_TOKEN и TELEGRAM_CHAT_IDS в переменных окружения")
 
     warmup()
 
-    # End-to-end тест, если включён FORCE_TEST=1
+    if CHECK_ALL:
+        run_check_all()
+        return
+
     if FORCE_TEST:
         run_force_test()
         return
@@ -431,9 +491,13 @@ def main():
             new = fetch_new(con, first_run)
             if first_run:
                 log.info("первый запуск: запоминаю %d текущих лотов без отправки", len(new))
+                stats_checked += len(new)
             else:
                 log.info("новых лотов: %d", len(new))
+                stats_checked += len(new)
+                stats_new += len(new)
                 n = process(new)
+                stats_matched += n
                 log.info("отправлено: %d", n)
             con.executemany("INSERT OR IGNORE INTO seen VALUES (?)", [(l["id"],) for l in new])
             con.commit()
@@ -446,6 +510,14 @@ def main():
                 warmup()
             if fails == 5:
                 tg_send(f"⚠️ Бот 5 раз подряд не смог получить данные: {ex}")
+        
+        # Проверяем heartbeat
+        if time.time() - LAST_HEARTBEAT >= HEARTBEAT_INTERVAL:
+            try:
+                send_heartbeat()
+            except Exception as ex:
+                log.warning("не удалось отправить heartbeat: %s", ex)
+        
         time.sleep(INTERVAL)
 
 
